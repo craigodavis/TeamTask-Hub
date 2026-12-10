@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getProduct, updateProduct, createProduct } from '../api';
+import { getProduct, updateProduct, createProduct, uploadProductImage, removeProductImage } from '../api';
 import { RichEditor } from '../components/RichEditor';
 import './ProductDetail.css';
 import './ProductLines.css';
@@ -133,6 +133,10 @@ export function ProductDetail() {
 
   // Original product data (for sync badge)
   const [productSync, setProductSync] = useState(null);
+  const [images, setImages]           = useState([]);
+  const [imgBusy, setImgBusy]         = useState(false);
+  const [imgError, setImgError]       = useState('');
+  const fileInputRef                  = useRef(null);
 
   // The product line this vintage belongs to. When set, the line owns the wine-level
   // fields and they render read-only here — edited once on the line, not per vintage.
@@ -178,6 +182,7 @@ export function ProductDetail() {
         setVariants((p.variants || []).map((v) => ({ ...v, _price: v.price_cents != null ? (v.price_cents / 100).toFixed(2) : '' })));
         setProductSku(p.sku || '');
         setProductSync(p.sync || null);
+        setImages(Array.isArray(p.images) ? p.images : []);
       })
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
@@ -322,6 +327,35 @@ export function ProductDetail() {
   }
 
   // ── Render ──────────────────────────────────────────────────────────────────
+  async function handleImagePick(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';           // so picking the same file twice still fires
+    if (!file) return;
+    setImgError('');
+    setImgBusy(true);
+    try {
+      const out = await uploadProductImage(id, file);
+      setImages(out.images || []);
+    } catch (err) {
+      setImgError(err.message || 'Upload failed');
+    } finally {
+      setImgBusy(false);
+    }
+  }
+
+  async function handleImageRemove() {
+    setImgError('');
+    setImgBusy(true);
+    try {
+      await removeProductImage(id);
+      setImages([]);
+    } catch (err) {
+      setImgError(err.message || 'Could not remove the image');
+    } finally {
+      setImgBusy(false);
+    }
+  }
+
   if (loading) return <div className="pd-loading">Loading product…</div>;
 
   const pageTitle = isNew ? 'New Product' : name || 'Product Detail';
@@ -364,6 +398,49 @@ export function ProductDetail() {
 
       {tab === 'details' && (
         <>
+          {/* The picture. Until 2026-12-10 there was no way to set one at all --
+              the column was filled only by the Commerce7 import, so a wine
+              without a photo in C7 simply never had one. An image set here wins
+              over C7: a re-import fills an empty slot but cannot replace this. */}
+          <div className="pd-image-block">
+            <div className="pd-image-preview">
+              {images[0]?.url
+                ? <img src={images[0].url} alt={images[0].alt || name || 'Product image'} />
+                : <div className="pd-image-empty" aria-hidden="true">No image</div>}
+            </div>
+            <div className="pd-image-side">
+              <p className="pd-image-title">Product image</p>
+              {isNew ? (
+                <p className="pd-image-hint">Create the product first, then add a picture.</p>
+              ) : (
+                <>
+                  <div className="pd-image-actions">
+                    <button type="button" className="pd-image-btn"
+                            onClick={() => fileInputRef.current?.click()} disabled={imgBusy}>
+                      {imgBusy ? 'Working…' : images[0] ? 'Replace' : 'Upload image'}
+                    </button>
+                    {images[0] && (
+                      <button type="button" className="pd-image-btn pd-image-btn-danger"
+                              onClick={handleImageRemove} disabled={imgBusy}>
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                  <input ref={fileInputRef} type="file" accept="image/*"
+                         onChange={handleImagePick} style={{ display: 'none' }} />
+                  <p className="pd-image-hint">
+                    {images[0]?.source === 'local'
+                      ? 'Uploaded here. A Commerce7 import will not replace it.'
+                      : images[0]
+                        ? 'Came from Commerce7. Upload one here to take ownership of it.'
+                        : 'JPG or PNG, up to 25MB. Saved to the media library too.'}
+                  </p>
+                  {imgError && <p className="pd-image-error">{imgError}</p>}
+                </>
+              )}
+            </div>
+          </div>
+
           {/* Inherited from the product line — read-only here by design. These are
               facts about the wine, not the vintage, so they are edited in one place. */}
           {line ? (

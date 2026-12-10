@@ -6,10 +6,13 @@
  */
 
 import express from 'express';
+import multer from 'multer';
+import path from 'path';
 import { pool, query } from '../db.js';
 import { requireAuth, requireCapability } from '../middleware/auth.js';
 import { runCatalogSync, getLastSyncJob } from '../lib/squareCatalogSync.js';
 import { defaultVariantSku, isGlassVolume } from '../lib/skuNomenclature.js';
+import { MEDIA_DIR, generateVariants, safeBase } from '../lib/mediaVariants.js';
 
 const router = express.Router();
 const appSchema = process.env.DB_SCHEMA || 'teamtask_hub';
@@ -389,7 +392,18 @@ router.post('/import/c7', requireAuth, requireCapability('wine.products'), async
             `UPDATE product.products SET
                name = $1, description = $2, vintage = $3, varietal = $4,
                wine_style = $5, appellation = $6, region = $7, country = $8,
-               alcohol_pct = $9, is_available = $10, images = $11, product_type = $12, updated_at = NOW()
+               alcohol_pct = $9, is_available = $10, product_type = $12, updated_at = NOW(),
+               -- A picture uploaded in TeamHub wins. C7's only fills an empty
+               -- slot, so re-importing can never wipe one somebody chose here.
+               -- The unqualified images on the right is this row's current
+               -- value, which is what makes this a keep rather than a write.
+               images = CASE
+                 WHEN jsonb_typeof(images) = 'array'
+                  AND EXISTS (SELECT 1 FROM jsonb_array_elements(images) e
+                               WHERE e->>'source' = 'local')
+                 THEN images
+                 ELSE $11::jsonb
+               END
              WHERE id = $13`,
             [
               p.title || 'Unnamed Product',
@@ -1441,6 +1455,103 @@ router.put('/:id/glass', requireCapability('wine.products'), async (req, res) =>
       [req.params.id]
     );
     res.json({ ok: true, glass: r.rows[0] || null });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Product image ─────────────────────────────────────────────────────────────
+//
+// products.images is a jsonb array of { url, alt, position }. Until now the only
+// thing that ever wrote it was the Commerce7 import, so a wine without a picture
+// in C7 had no way to get one: the detail page had no image control at all and
+// PUT /:id never touched the column.
+//
+// An image uploaded here carries source: 'local', and that flag is the whole
+// contract with the C7 import -- see keepLocalImages(). A local picture wins;
+// C7's only fills an empty slot. Craig asked for it that way on 2026-12-10, and
+// it is the right way round: this is where somebody chooses the photo, so an
+// import must not be able to take it back.
+const imageUpload = multer({
+  storage: multer.diskStorage({
+    destination: MEDIA_DIR,
+    filename: (_req, file, cb) =>
+      cb(null, `product-${safeBase(file.originalname)}-${Date.now()}${path.extname(file.originalname).toLowerCase() || '.jpg'}`),
+  }),
+  limits: { fileSize: 25 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) =>
+    file.mimetype.startsWith('image/') ? cb(null, true) : cb(new Error('Only image files are allowed')),
+});
+
+/**
+ * POST /api/products/:id/image  (field: "file")
+ * Replaces whatever picture the product had with an uploaded one.
+ */
+router.post('/:id/image', requireAuth, requireCapability('wine.products'),
+  imageUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    const companyId = cid(req);
+
+    const owns = await query(
+      `SELECT name FROM product.products WHERE id = $1 AND company_id = $2`,
+      [req.params.id, companyId]
+    );
+    if (!owns.rows.length) return res.status(404).json({ error: 'Product not found' });
+
+    const { filename, originalname, mimetype, size } = req.file;
+    const { original, variants, width, height } =
+      await generateVariants(path.join(MEDIA_DIR, filename), filename);
+
+    // Into the media library like every other upload, so it is reachable from
+    // Media rather than being a file only this one page knows about.
+    await query(
+      `INSERT INTO kindred_web.media
+         (filename, original_name, url, mime, width, height, size_bytes, alt_text,
+          folder, variants, source, company_id, uploaded_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'products',$9,'upload',$10,$11)`,
+      [filename, originalname, original.url, mimetype, width, height, size,
+       owns.rows[0].name || null, variants ? JSON.stringify(variants) : null,
+       companyId, req.userId]
+    );
+
+    const images = [{
+      url: original.url,
+      alt: owns.rows[0].name || '',
+      position: 0,
+      source: 'local',
+      uploaded_at: new Date().toISOString(),
+    }];
+
+    await query(
+      `UPDATE product.products SET images = $1::jsonb, updated_at = NOW(), updated_by = $2
+        WHERE id = $3 AND company_id = $4`,
+      [JSON.stringify(images), req.userId, req.params.id, companyId]
+    );
+
+    res.status(201).json({ ok: true, images });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * DELETE /api/products/:id/image — drop the picture.
+ *
+ * Clears the column rather than falling back to C7's: re-importing is how you
+ * ask for C7's picture back, and silently resurrecting one you just deleted
+ * would be indistinguishable from the delete having failed. The media row and
+ * the file are kept, so the image is still in the library.
+ */
+router.delete('/:id/image', requireAuth, requireCapability('wine.products'), async (req, res) => {
+  try {
+    const r = await query(
+      `UPDATE product.products SET images = '[]'::jsonb, updated_at = NOW(), updated_by = $1
+        WHERE id = $2 AND company_id = $3 RETURNING id`,
+      [req.userId, req.params.id, cid(req)]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: 'Product not found' });
+    res.json({ ok: true, images: [] });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

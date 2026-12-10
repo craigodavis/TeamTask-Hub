@@ -2933,6 +2933,29 @@ export async function uploadMyCrewPhoto(file) {
   return data;
 }
 
+// ── Product image ─────────────────────────────────────────────────────────────
+// An image set here carries source:'local' on the server, which is what stops a
+// Commerce7 re-import from replacing it.
+export async function uploadProductImage(productId, file) {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch(`${API}/products/${productId}/image`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${getToken()}` }, // no Content-Type — browser sets the boundary
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Upload failed');
+  return data;
+}
+
+export async function removeProductImage(productId) {
+  const res = await fetch(`${API}/products/${productId}/image`, { method: 'DELETE', headers: headers() });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Could not remove the image');
+  return data;
+}
+
 export async function removeMyCrewPhoto() {
   const res = await fetch(`${API}/crew/me/photo`, { method: 'DELETE', headers: headers() });
   const data = await res.json().catch(() => ({}));
