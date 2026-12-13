@@ -14,13 +14,17 @@ async function getSquareConfig(companyId) {
   return { token, base };
 }
 
-export async function runPaymentSync(companyId, lastSyncedAt = null) {
+export async function runPaymentSync(companyId, lastSyncedAt = null, window = null) {
   const { token, base } = await getSquareConfig(companyId);
   if (!token) throw new Error('Square access token not configured');
 
-  const beginTime = lastSyncedAt
-    ? new Date(new Date(lastSyncedAt).getTime() - 60 * 60 * 1000).toISOString()
-    : new Date(Date.now() - 2 * 365 * 24 * 60 * 60 * 1000).toISOString();
+  // A windowed run is a backfill of one slice of history; otherwise this is the
+  // ordinary incremental (1hr overlap) or the 2-year initial pull.
+  const beginTime = window
+    ? window.startAt
+    : lastSyncedAt
+      ? new Date(new Date(lastSyncedAt).getTime() - 60 * 60 * 1000).toISOString()
+      : new Date(Date.now() - 2 * 365 * 24 * 60 * 60 * 1000).toISOString();
 
   // Square's ListPayments defaults to the MAIN location only when location_id is
   // omitted — so a multi-location seller silently syncs just one location's
@@ -40,6 +44,7 @@ export async function runPaymentSync(companyId, lastSyncedAt = null) {
     do {
       const url = new URL(`${base}/v2/payments`);
       url.searchParams.set('begin_time', beginTime);
+      if (window?.endAt) url.searchParams.set('end_time', window.endAt);
       url.searchParams.set('sort_order', 'ASC');
       url.searchParams.set('limit', '200');
       if (locationId) url.searchParams.set('location_id', locationId);

@@ -17,19 +17,22 @@ async function getSquareConfig(companyId) {
   return { token, base };
 }
 
-export async function runPayoutSync(companyId, lastSyncedAt = null) {
+export async function runPayoutSync(companyId, lastSyncedAt = null, window = null) {
   const { token, base } = await getSquareConfig(companyId);
   if (!token) throw new Error('Square access token not configured');
 
-  const beginTime = lastSyncedAt
-    ? new Date(new Date(lastSyncedAt).getTime() - 60 * 60 * 1000).toISOString()
-    : new Date(Date.now() - 2 * 365 * 24 * 60 * 60 * 1000).toISOString();
+  const beginTime = window
+    ? window.startAt
+    : lastSyncedAt
+      ? new Date(new Date(lastSyncedAt).getTime() - 60 * 60 * 1000).toISOString()
+      : new Date(Date.now() - 2 * 365 * 24 * 60 * 60 * 1000).toISOString();
 
   const payouts = [];
   let cursor = null;
   do {
     const url = new URL(`${base}/v2/payouts`);
     url.searchParams.set('begin_time', beginTime);
+    if (window?.endAt) url.searchParams.set('end_time', window.endAt);
     url.searchParams.set('sort_order', 'ASC');
     url.searchParams.set('limit', '100');
     if (cursor) url.searchParams.set('cursor', cursor);

@@ -44,22 +44,26 @@ async function getLocationIds(token, base) {
   return (data.locations || []).filter(l => l.status === 'ACTIVE').map(l => l.id);
 }
 
-async function searchTimecards(token, base, locationIds, updatedAfter) {
+async function searchTimecards(token, base, locationIds, updatedAfter, window = null) {
   const timecards = [];
   let cursor = null;
 
   // Rolling 30-day window on incremental (re-checks status on every run,
   // see file header); full 2-year window on initial sync.
-  const startAt = updatedAfter
-    ? new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
-    : new Date(Date.now() - 2 * 365 * 24 * 60 * 60 * 1000).toISOString();
+  // Timecards are filtered by the shift's own start_at (see the file header),
+  // so a backfill window maps onto it directly.
+  const startAt = window
+    ? window.startAt
+    : updatedAfter
+      ? new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
+      : new Date(Date.now() - 2 * 365 * 24 * 60 * 60 * 1000).toISOString();
 
   do {
     const body = {
       query: {
         filter: {
           location_ids: locationIds,
-          start: { start_at: startAt },
+          start: window?.endAt ? { start_at: startAt, end_at: window.endAt } : { start_at: startAt },
         },
       },
       limit: 200,
@@ -89,14 +93,14 @@ async function searchTimecards(token, base, locationIds, updatedAfter) {
   return timecards;
 }
 
-export async function runShiftSync(companyId, lastSyncedAt = null) {
+export async function runShiftSync(companyId, lastSyncedAt = null, window = null) {
   const { token, base } = await getSquareConfig(companyId);
   if (!token) throw new Error('Square access token not configured');
 
   const locationIds = await getLocationIds(token, base);
   if (!locationIds.length) throw new Error('No active Square locations found');
 
-  const timecards = await searchTimecards(token, base, locationIds, lastSyncedAt);
+  const timecards = await searchTimecards(token, base, locationIds, lastSyncedAt, window);
   if (!timecards.length) return { shiftsUpserted: 0, breaksUpserted: 0 };
 
   let shiftsUpserted = 0;

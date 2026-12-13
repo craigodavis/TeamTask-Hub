@@ -32,9 +32,47 @@ async function getLocationIds(token, base) {
   return (data.locations || []).filter(l => l.status === 'ACTIVE').map(l => l.id);
 }
 
-async function searchOrders(token, base, locationIds, updatedAfter) {
+async function searchOrders(token, base, locationIds, updatedAfter, window = null) {
   const orders = [];
   let cursor = null;
+
+  // Backfill window. The incremental path filters on updated_at, which is right
+  // for "what changed since last night" but wrong for "give me 2021": an order
+  // created in 2021 and touched in 2024 would land in the wrong slice, and one
+  // never touched again could be missed by a naive updated_at range. So a
+  // windowed run filters on created_at instead, and Square requires the sort
+  // field to match the filter field. Windows exist because the initial sync only
+  // ever reached back 2 years -- everything before that was never requested.
+  if (window) {
+    do {
+      const body = {
+        location_ids: locationIds,
+        query: {
+          filter: {
+            date_time_filter: { created_at: { start_at: window.startAt, end_at: window.endAt } },
+            state_filter:     { states: ['COMPLETED', 'CANCELED'] },
+          },
+          sort: { sort_field: 'CREATED_AT', sort_order: 'ASC' },
+        },
+        limit: 500,
+      };
+      if (cursor) body.cursor = cursor;
+      const res = await fetch(`${base}/v2/orders/search`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Square-Version': '2025-05-21',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(`Square orders search ${res.status}: ${await res.text()}`);
+      const data = await res.json();
+      if (data.orders) orders.push(...data.orders);
+      cursor = data.cursor || null;
+    } while (cursor);
+    return orders;
+  }
 
   // Re-pull a trailing 3-day window on every incremental. Orders often settle/close
   // AFTER our nightly run (late tabs, batch close-outs, auto-gratuity) so their
@@ -78,14 +116,14 @@ async function searchOrders(token, base, locationIds, updatedAfter) {
   return orders;
 }
 
-export async function runOrdersSync(companyId, lastSyncedAt = null) {
+export async function runOrdersSync(companyId, lastSyncedAt = null, window = null) {
   const { token, base } = await getSquareConfig(companyId);
   if (!token) throw new Error('Square access token not configured');
 
   const locationIds = await getLocationIds(token, base);
   if (!locationIds.length) throw new Error('No active Square locations found');
 
-  const orders = await searchOrders(token, base, locationIds, lastSyncedAt);
+  const orders = await searchOrders(token, base, locationIds, lastSyncedAt, window);
   if (!orders.length) return { ordersUpserted: 0, lineItemsUpserted: 0 };
 
   let ordersUpserted    = 0;
