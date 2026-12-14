@@ -10,7 +10,7 @@ import { toTotalBottles, fromTotalBottles, toTotalBottlesFromRows, fromTotalBott
          parseVolumeMl, mlToLitersGallons, CASE_SIZE, CASES_PER_ROW } from '../lib/wineInventory.js';
 import { unfulfilledAsOf } from '../lib/abcFiling.js';
 import { estimateForProducts } from '../lib/inventoryEstimate.js';
-import { recordCount } from '../lib/wineInventoryOps.js';
+import { recordCount, undoCount, InventoryError } from '../lib/wineInventoryOps.js';
 
 const router = express.Router();
 const cid = (req) => req.companyId;
@@ -162,144 +162,35 @@ router.post('/', requireCapability('wine.inventory'), async (req, res) => {
 // Discards the last count for this wine at this location and restores the one
 // before it.
 //
-// Two things make this less obvious than it sounds:
+// The rules live in lib/wineInventoryOps.js, because the Kith connector undoes
+// counts too and the contiguous-run rule must not exist twice. This route owns
+// only the transaction and the HTTP status.
 //
-//  1. One count is NOT one log row. The card draft-saves on a debounce and again
-//     on blur before Done writes the final figure, so a single count lands as two
-//     to four identical rows milliseconds apart — 23 Summer Silhouette's mis-entry
-//     wrote three. Popping one row would discard a duplicate and leave the figure
-//     unchanged, so the button would look broken and get pressed again. We pop the
-//     whole contiguous run of rows holding the current value: one logical count.
-//  2. It DELETES rather than appending a correction. The ABC filing reconstructs
-//     physical counts from this log, so a mis-keyed figure left in it keeps
-//     distorting the as-of-date reports; and appending would make the next undo
-//     find the mistake again and flip back to it forever.
+// It passes no `ownTodayOnly`: from the screen anyone with the capability may
+// take back anyone's count from any day, because the confirm names the figure
+// and the wine is in front of them. The connector, which has no card to look at,
+// is the caller that is restricted.
 router.post('/undo', requireCapability('wine.inventory'), async (req, res) => {
   const { product_id, location_id } = req.body || {};
-  if (!product_id || !location_id) {
-    return res.status(400).json({ error: 'product_id and location_id are required' });
-  }
-  const companyId = cid(req);
   // query() releases its pool client per call, so BEGIN/COMMIT through it would
   // land on different connections and not be a transaction at all. Hold one.
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-
-    // Lock the live row first, so two people undoing the same wine cannot both
-    // read the same "current" value and pop past each other.
-    const live = (await client.query(
-      `SELECT total_bottles, library_bottles FROM product.product_inventory
-        WHERE product_id = $1 AND location_id = $2
-          FOR UPDATE`,
-      [product_id, location_id]
-    )).rows[0];
-
-    const latest = (await client.query(
-      `SELECT id, total_bottles, library_bottles, counted_at
-         FROM product.product_inventory_log
-        WHERE product_id = $1 AND location_id = $2 AND company_id = $3
-          AND voided_at IS NULL
-        ORDER BY counted_at DESC, id DESC
-        LIMIT 1`,
-      [product_id, location_id, companyId]
-    )).rows[0];
-
-    if (!latest && !live) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'No count on record here, so there is nothing to undo.' });
-    }
-    if (!latest) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        error: 'This figure has no count history behind it, so there is nothing to go back to.',
-      });
-    }
-
-    // The newest row holding a DIFFERENT figure is the count before this one.
-    // Everything above it is the current count's duplicate writes.
-    const prev = (await client.query(
-      `SELECT id, total_bottles, library_bottles, counted_at, counted_by
-         FROM product.product_inventory_log
-        WHERE product_id = $1 AND location_id = $2 AND company_id = $3
-          AND voided_at IS NULL
-          AND (total_bottles IS DISTINCT FROM $4 OR library_bottles IS DISTINCT FROM $5)
-        ORDER BY counted_at DESC, id DESC
-        LIMIT 1`,
-      [product_id, location_id, companyId, latest.total_bottles, latest.library_bottles]
-    )).rows[0] || null;
-
-    // Void, never delete. With prev, void everything above it: that is the burst
-    // of duplicate writes making up the one count being undone. Without prev, every
-    // live row holds the same figure, so the whole live history IS that one count
-    // and all of it is voided — but the rows survive, so nothing can be orphaned
-    // and a mistake stays auditable.
-    const del = await client.query(
-      prev
-        ? `UPDATE product.product_inventory_log
-              SET voided_at = NOW(), voided_by = $6
-            WHERE product_id = $1 AND location_id = $2 AND company_id = $3
-              AND voided_at IS NULL
-              AND (counted_at, id) > ($4, $5)`
-        : `UPDATE product.product_inventory_log
-              SET voided_at = NOW(), voided_by = $4
-            WHERE product_id = $1 AND location_id = $2 AND company_id = $3
-              AND voided_at IS NULL`,
-      prev
-        ? [product_id, location_id, companyId, prev.counted_at, prev.id, req.userId || null]
-        : [product_id, location_id, companyId, req.userId || null]
-    );
-
-    if (prev) {
-      // Restore the EARLIER timestamp, not NOW(). The wine has to stop looking
-      // counted-today so it returns to the Uncompleted list to be counted
-      // properly — which is the whole point of undoing a wrong entry.
-      await client.query(
-        `UPDATE product.product_inventory
-            SET total_bottles = $3, library_bottles = $4,
-                last_counted_at = $5, last_counted_by = $6,
-                -- The point of undoing is to get the wine back so it can be
-                -- counted again. Restoring the earlier timestamp is not enough on
-                -- its own: when a wine was counted twice in one day the restored
-                -- timestamp is also today, so the date arithmetic alone would keep
-                -- it marked done. 25 A Souvenir hit exactly that.
-                recount_requested = true
-          WHERE product_id = $1 AND location_id = $2`,
-        [product_id, location_id, prev.total_bottles, prev.library_bottles,
-         prev.counted_at, prev.counted_by]
-      );
-    } else {
-      // Back to never-counted rather than to a zero, which would read as
-      // "somebody looked and found none".
-      await client.query(
-        `UPDATE product.product_inventory
-            SET total_bottles = 0, library_bottles = 0,
-                last_counted_at = NULL, last_counted_by = NULL,
-                recount_requested = true
-          WHERE product_id = $1 AND location_id = $2`,
-        [product_id, location_id]
-      );
-    }
-
-    await client.query('COMMIT');
-    res.json({
-      ok: true,
-      rows_voided: del.rowCount,
-      undone: {
-        ...fromTotalBottles(latest.total_bottles),
-        total_bottles: latest.total_bottles,
-        counted_at: latest.counted_at,
-      },
-      restored: prev
-        ? { ...fromTotalBottles(prev.total_bottles),
-            rows_view: fromTotalBottlesWithRows(prev.total_bottles),
-            total_bottles: prev.total_bottles,
-            counted_at: prev.counted_at }
-        : null,
-      now_uncounted: !prev,
+    const result = await undoCount({
+      client,
+      companyId: cid(req),
+      userId: req.userId,
+      product_id,
+      location_id,
     });
+    await client.query('COMMIT');
+    res.json(result);
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
+    if (err instanceof InventoryError) {
+      return res.status(err.status || 400).json({ error: err.message });
+    }
     console.error('[inventory/undo]', err.message);
     res.status(500).json({ error: err.message });
   } finally {

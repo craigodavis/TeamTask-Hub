@@ -30,8 +30,8 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { query } from '../db.js';
-import { recordCount, InventoryError } from '../lib/wineInventoryOps.js';
+import { query, pool } from '../db.js';
+import { recordCount, undoCount, InventoryError } from '../lib/wineInventoryOps.js';
 import { fromTotalBottles, CASE_SIZE } from '../lib/wineInventory.js';
 
 export const mcpConnectorRouter = express.Router();
@@ -101,6 +101,24 @@ async function callerFromBearer(req) {
  * A description is not a permission. "Inventory managers only" written into a
  * tool description is text a language model reads and may be argued out of.
  */
+/**
+ * Which midnight counts as midnight.
+ *
+ * Read from the company row so this rule cannot drift from the rest of the app,
+ * which already asks the same question for the counted-today column. Kindred's
+ * row says `America/Denver`; Caldwell keeps Mountain time, so that and
+ * `America/Boise` are the same offset and the same DST dates -- the stored value
+ * is used, and the name differing from the valley's is not a bug.
+ *
+ * The fallback is NOT UTC. An unset timezone with a UTC fallback would put the
+ * day boundary at 5pm local, so an evening count would be "yesterday" and could
+ * not be taken back by the person who just made it.
+ */
+async function dayBoundaryZone(companyId) {
+  const r = await query(`SELECT timezone FROM companies WHERE id = $1`, [companyId]);
+  return r.rows[0]?.timezone || 'America/Boise';
+}
+
 function buildServer(who) {
   const server = new McpServer({ name: 'teamhub', version: '1.0.0' });
   const can = (cap) => who.capabilities.has(cap);
@@ -142,8 +160,12 @@ function buildServer(who) {
       inputSchema: {},
     }, guard('wine.inventory', async () => {
       const { rows } = await query(
+        // deleted_at IS NULL, like every other list in the app. Without it a
+        // retired location is still offered here, and counting into one writes a
+        // figure nobody will ever see again.
         `SELECT id, name, allows_library, is_library_only
-           FROM locations WHERE company_id = $1 ORDER BY name`,
+           FROM locations WHERE company_id = $1 AND deleted_at IS NULL
+          ORDER BY name`,
         [who.company_id]
       );
       return text(rows);
@@ -194,7 +216,12 @@ function buildServer(who) {
       description:
         'Record a physical count of one wine at one location. This REPLACES the current figure ' +
         'and is attributed to you. Confirm the wine, the location and the numbers with the person ' +
-        'before calling it — find_wine shows what is on record now.',
+        'before calling it — find_wine shows what is on record now. ' +
+        'DURING A COUNTING SESSION, KEEP THE RUNNING TALLY YOURSELF and call this once per wine, ' +
+        'with the final figure only. If they add to a wine ("another two cases of that one") or ' +
+        'correct themselves ("no, make it 14"), work out the new total and submit THAT — do not ' +
+        'file each step and undo it. Every call replaces the figure and writes a log row the ABC ' +
+        'filing reads, so a count that was typed three times reads as three counts.',
       inputSchema: {
         product_id:  z.string().describe('the wine id from find_wine'),
         location_id: z.string().describe('the location id from list_wine_locations or find_wine'),
@@ -214,15 +241,68 @@ function buildServer(who) {
         recorded: true,
         ...result,
         counted_by: who.display_name,
-        // Deliberately points at the screen rather than a tool: undo is not
-        // offered here yet, and recording a corrected figure is NOT the same
-        // thing. Undo restores the previous count and voids the bad rows, which
-        // is what keeps the ABC filing's as-of-date reconstruction honest; a
-        // fresh count just layers another figure on top.
-        note: 'This replaced the previous figure. If it was wrong, Undo on the '
-            + 'Wine Inventory screen puts the previous count back — recording a '
-            + 'corrected figure here does not do the same thing.',
+        // Says undo exists without inviting it. Recording a corrected figure is
+        // NOT the same thing: undo voids the bad rows and restores the previous
+        // count, which is what keeps the ABC filing's as-of-date reconstruction
+        // honest, while a fresh count layers another figure on top.
+        note: 'This replaced the previous figure. If it was wrong, undo_wine_count '
+            + 'takes it back (yours, today only) and puts the previous count back; '
+            + 'for anything older, Undo on the Wine Inventory screen. Recording a '
+            + 'corrected figure instead does not do the same thing.',
       });
+    }));
+
+    server.registerTool('undo_wine_count', {
+      description:
+        'LAST RESORT, for a count that has already been submitted. Takes back the last count you '
+        + 'recorded for one wine at one location and puts the previous figure back. Only your own '
+        + 'counts, and only ones entered today — anything else is refused and has to be undone with '
+        + 'the Undo button on the Wine Inventory screen. Do NOT use this to adjust a count mid-session: '
+        + 'keep the running tally and submit the final figure once. Use it when a figure was already '
+        + 'filed and is wrong — the wrong wine, the wrong location, a mistyped number.',
+      inputSchema: {
+        product_id:  z.string().describe('the wine id from find_wine'),
+        location_id: z.string().describe('the location id from list_wine_locations or find_wine'),
+      },
+    }, guard('wine.inventory', async ({ product_id, location_id }) => {
+      // The transaction lives here because undoCount deliberately does not own
+      // one: it runs SELECT ... FOR UPDATE on the client it is given, so the
+      // lock has to be held by whoever opened the transaction.
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await undoCount({
+          client,
+          companyId: who.company_id,
+          userId: who.user_id,
+          product_id,
+          location_id,
+          // The whole difference between this caller and the screen. See undoCount.
+          ownTodayOnly: true,
+          timezone: await dayBoundaryZone(who.company_id),
+        });
+        await client.query('COMMIT');
+        return text({
+          undone: true,
+          product: result.product,
+          location: result.location,
+          discarded: result.undone,
+          on_hand: result.on_hand,
+          now_uncounted: result.now_uncounted,
+          rows_voided: result.rows_voided,
+          note: result.now_uncounted
+            ? `${result.product} is back to never counted at ${result.location}, and is on the `
+              + 'Uncompleted list to be counted.'
+            : `${result.product} is back to ${result.on_hand.cases} cases and `
+              + `${result.on_hand.bottles} bottles at ${result.location}, and is on the `
+              + 'Uncompleted list to be counted again.',
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
     }));
   }
 
