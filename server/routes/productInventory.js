@@ -10,6 +10,7 @@ import { toTotalBottles, fromTotalBottles, toTotalBottlesFromRows, fromTotalBott
          parseVolumeMl, mlToLitersGallons, CASE_SIZE, CASES_PER_ROW } from '../lib/wineInventory.js';
 import { unfulfilledAsOf } from '../lib/abcFiling.js';
 import { estimateForProducts } from '../lib/inventoryEstimate.js';
+import { recordCount } from '../lib/wineInventoryOps.js';
 
 const router = express.Router();
 const cid = (req) => req.companyId;
@@ -143,80 +144,16 @@ router.get('/', requireCapability('wine.inventory'), async (req, res) => {
 // Body: { product_id, location_id, cases, bottles }
 router.post('/', requireCapability('wine.inventory'), async (req, res) => {
   try {
-    const { product_id, location_id, rows, cases, bottles,
-            library_rows, library_cases, library_bottles } = req.body;
-    if (!product_id || !location_id) {
-      return res.status(400).json({ error: 'product_id and location_id are required' });
-    }
-    const companyId = cid(req);
-    // rows is optional and additive — an absent rows behaves exactly as before,
-    // so an older client (or a mid-count tab that has not reloaded) keeps working.
-    const totalBottles = toTotalBottlesFromRows(rows, cases, bottles);
-    const libraryBottles = toTotalBottlesFromRows(library_rows, library_cases, library_bottles);
-
-    // Library is its own pile, not a slice of the regular count, so there is no
-    // ceiling to check — regular can be zero while the library holds eleven
-    // cases. Both still have to be non-negative, which the database enforces.
-
-    // Not every location keeps library stock. The count screen hides the field
-    // there, but hiding a control is presentation — this is the rule.
-    if (libraryBottles > 0) {
-      const loc = await query(
-        `SELECT name, allows_library FROM locations WHERE id = $1 AND company_id = $2`,
-        [location_id, companyId]
-      );
-      if (loc.rows[0] && loc.rows[0].allows_library === false) {
-        return res.status(400).json({
-          error: `${loc.rows[0].name} does not hold library stock — record it at the location that does.`,
-        });
-      }
-    }
-
-    await query(
-      `INSERT INTO product.product_inventory
-         (product_id, location_id, company_id, total_bottles, library_bottles,
-          last_counted_at, last_counted_by)
-       VALUES ($1, $2, $3, $4, $6, NOW(), $5)
-       ON CONFLICT (product_id, location_id) DO UPDATE
-         SET total_bottles = $4, library_bottles = $6,
-             last_counted_at = NOW(), last_counted_by = $5,
-             -- Counting it is what satisfies an outstanding recount request.
-             recount_requested = false`,
-      [product_id, location_id, companyId, totalBottles, req.userId, libraryBottles]
-    );
-
-    await query(
-      `INSERT INTO product.product_inventory_log
-         (product_id, location_id, company_id, total_bottles, library_bottles, counted_by)
-       VALUES ($1, $2, $3, $4, $6, $5)`,
-      [product_id, location_id, companyId, totalBottles, req.userId, libraryBottles]
-    );
-
-    // Counting a wine at a library location IS the statement that it is a library
-    // wine — flagging it here means the roster maintains itself as the cellar gets
-    // walked, instead of needing a separate admin step before a count can happen.
-    // One-way on purpose: it never clears the flag, so a wine counted down to zero
-    // in the cellar stays on next month's list to be confirmed as still empty.
-    if (totalBottles > 0) {
-      await query(
-        `UPDATE product.products p SET is_library = true
-          WHERE p.id = $1 AND p.company_id = $2 AND p.is_library = false
-            AND EXISTS (SELECT 1 FROM locations l
-                         WHERE l.id = $3 AND l.company_id = $2 AND l.is_library_only)`,
-        [product_id, companyId, location_id]
-      );
-    }
-
-    res.status(201).json({
-      ...fromTotalBottles(totalBottles),
-      rows_view: fromTotalBottlesWithRows(totalBottles),
-      library: fromTotalBottles(libraryBottles),
-      library_rows_view: fromTotalBottlesWithRows(libraryBottles),
-      cases_per_row: CASES_PER_ROW,
-      counted_today: true,
+    // The rules live in lib/wineInventoryOps.js so the Kith connector records a
+    // count through exactly the same code this screen does.
+    const result = await recordCount({
+      companyId: cid(req),
+      userId: req.userId,
+      ...req.body,
     });
+    res.status(201).json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 

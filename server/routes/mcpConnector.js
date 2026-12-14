@@ -1,0 +1,259 @@
+/**
+ * TeamHub's connector door — POST /api/mcp
+ *
+ * The missing half of the Kith connector. CONNECTOR.md's "Not done yet" named
+ * it exactly: *"`teamhub` is already a valid grant and has no endpoint, so
+ * granting it today offers nothing. The relay needs no changes for it — only a
+ * `/api/mcp` on TeamHub's side and `TEAMHUB_MCP_URL`."* This is that endpoint.
+ *
+ * Kith is the only authorization server. An employee adds Kith's connector in
+ * Claude, signs in as themselves, and Kith relays the call here with the bearer
+ * it minted. Kith and TeamHub share one Postgres, so this verifies the token
+ * ITSELF rather than trusting the relay — this endpoint is reachable from the
+ * internet, so "Kith already checked" is not something TeamHub can know.
+ *
+ * This is NOT the read-only /mcp/<MCP_PATH_SECRET> door in routes/mcpDb.js.
+ * That one is guarded by an unguessable URL and is all of one person's read
+ * access; it stays exactly as it is. Vintly retired its equivalent on
+ * 2026-12-06 once this shape existed. The two differ in the only way that
+ * matters here: this one knows who is asking.
+ *
+ * What a caller may do is decided by their TeamHub capabilities, re-read from
+ * the database at the moment of the call. Not by the token, and not by the
+ * grant. A token minted in January must not still grant January's permissions:
+ * revoke wine.inventory on the Users screen and the next tool call reflects it,
+ * with nothing to revoke here.
+ */
+
+import express from 'express';
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { query } from '../db.js';
+import { recordCount, InventoryError } from '../lib/wineInventoryOps.js';
+import { fromTotalBottles, CASE_SIZE } from '../lib/wineInventory.js';
+
+export const mcpConnectorRouter = express.Router();
+
+const sha256 = (v) => crypto.createHash('sha256').update(v).digest('hex');
+const text = (v) => ({
+  content: [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v, null, 1) }],
+});
+
+/**
+ * Who is calling, and what may they do.
+ *
+ * Three facts, all read here, none taken on trust from the relay:
+ *   - the token is live, unexpired, unrevoked      kith.oauth_tokens
+ *   - the person still exists                      teamtask_hub.users
+ *   - somebody granted them TeamHub                kith.connector_grants
+ *
+ * Capabilities are read in the same breath, so authority is always as of now.
+ *
+ * Wrapped because the kith tables may not exist on a host where Kith's
+ * migrations 104/106 have not been applied. A missing table is "no access",
+ * not a 500, and must never be able to affect the read-only door.
+ */
+async function callerFromBearer(req) {
+  const hdr = req.headers.authorization || '';
+  if (!hdr.startsWith('Bearer ')) return null;
+  const token = hdr.slice(7).trim();
+  if (!token) return null;
+
+  try {
+    const { rows } = await query(
+      `SELECT t.user_id, t.company_id, u.display_name, u.email, u.role,
+              COALESCE(
+                (SELECT array_agg(c.capability)
+                   FROM teamtask_hub.user_capabilities c
+                  WHERE c.user_id = t.user_id AND c.company_id = t.company_id),
+                '{}'
+              ) AS capabilities
+         FROM kith.oauth_tokens t
+         JOIN teamtask_hub.users u
+           ON u.id = t.user_id AND u.deleted_at IS NULL
+         JOIN kith.connector_grants g
+           ON g.user_id = t.user_id AND g.company_id = t.company_id
+          AND g.app = 'teamhub' AND g.revoked_at IS NULL
+        WHERE t.access_token_hash = $1
+          AND t.revoked_at IS NULL
+          AND t.expires_at > NOW()`,
+      [sha256(token)]
+    );
+    if (!rows[0]) return null;
+    return { ...rows[0], capabilities: new Set(rows[0].capabilities || []) };
+  } catch (e) {
+    console.warn('[mcp-connector] bearer check unavailable:', e.message);
+    return null;
+  }
+}
+
+/**
+ * Two gates, not one — the shape Kith's connector settled on.
+ *
+ * A tool the caller's capabilities do not cover is left out of tools/list AND
+ * refused inside the call. The filtering is for the model, which uses a short
+ * list of relevant tools far better than a long list of mostly-forbidden ones.
+ * The refusal is the control: a tool name is a string a client may send without
+ * ever having asked for a list.
+ *
+ * A description is not a permission. "Inventory managers only" written into a
+ * tool description is text a language model reads and may be argued out of.
+ */
+function buildServer(who) {
+  const server = new McpServer({ name: 'teamhub', version: '1.0.0' });
+  const can = (cap) => who.capabilities.has(cap);
+
+  const guard = (cap, handler) => async (args) => {
+    // Belt and braces. Registration below is already conditional, so an
+    // ungranted tool is not merely hidden -- it does not exist to be called,
+    // and the SDK answers "tool not found". This check is what keeps that true
+    // if a later tool is ever registered unconditionally, and it reads the row
+    // fetched at the start of THIS request, not the token.
+    if (!can(cap)) return text(`You do not have permission to do that in TeamHub (needs ${cap}).`);
+    try {
+      return await handler(args);
+    } catch (err) {
+      // An InventoryError is a rule the caller broke and can act on; anything
+      // else is ours and should not be dressed up as advice.
+      if (err instanceof InventoryError) return text(`Refused: ${err.message}`);
+      console.error('[mcp-connector] tool failed:', err);
+      return text('That failed inside TeamHub. Nothing was written.');
+    }
+  };
+
+  // ── Everyone with the grant ────────────────────────────────────────────────
+  server.registerTool('whoami', {
+    description: 'Who TeamHub thinks you are, and what you are allowed to do here.',
+    inputSchema: {},
+  }, async () => text({
+    name: who.display_name,
+    email: who.email,
+    role: who.role,
+    capabilities: [...who.capabilities].sort(),
+    can_count_wine: can('wine.inventory'),
+  }));
+
+  // ── Reading inventory: wine.inventory ──────────────────────────────────────
+  if (can('wine.inventory')) {
+    server.registerTool('list_wine_locations', {
+      description: 'Places wine inventory is counted, with whether each holds library stock.',
+      inputSchema: {},
+    }, guard('wine.inventory', async () => {
+      const { rows } = await query(
+        `SELECT id, name, allows_library, is_library_only
+           FROM locations WHERE company_id = $1 ORDER BY name`,
+        [who.company_id]
+      );
+      return text(rows);
+    }));
+
+    server.registerTool('find_wine', {
+      description:
+        'Find wines by name fragment. Returns each wine with its current count at every location, ' +
+        'so you can confirm you have the right one before recording anything.',
+      inputSchema: {
+        query: z.string().describe('part of the wine name, e.g. "mama" or "into the mystic"'),
+      },
+    }, guard('wine.inventory', async ({ query: q }) => {
+      const { rows } = await query(
+        `SELECT p.id, p.name, p.vintage, p.varietal,
+                COALESCE(json_agg(
+                  json_build_object(
+                    'location', l.name,
+                    'location_id', l.id,
+                    'bottles', pi.total_bottles,
+                    'library_bottles', pi.library_bottles,
+                    'last_counted_at', pi.last_counted_at,
+                    'last_counted_by', cu.display_name
+                  ) ORDER BY l.name
+                ) FILTER (WHERE l.id IS NOT NULL), '[]') AS stock
+           FROM product.products p
+           LEFT JOIN product.product_inventory pi ON pi.product_id = p.id
+           LEFT JOIN locations l ON l.id = pi.location_id
+           LEFT JOIN teamtask_hub.users cu ON cu.id = pi.last_counted_by
+          WHERE p.company_id = $1 AND p.is_archived = false AND p.name ILIKE $2
+          GROUP BY p.id, p.name, p.vintage, p.varietal
+          ORDER BY p.name LIMIT 25`,
+        [who.company_id, `%${q}%`]
+      );
+      // Bottles are what the database stores; cases are what people count in.
+      const shaped = rows.map((r) => ({
+        ...r,
+        stock: (r.stock || []).map((s) => ({
+          ...s,
+          ...(s.bottles == null ? { counted: false } : fromTotalBottles(s.bottles)),
+        })),
+      }));
+      return text({ case_size: CASE_SIZE, wines: shaped });
+    }));
+
+    // ── Writing: the point of the exercise ───────────────────────────────────
+    server.registerTool('record_wine_count', {
+      description:
+        'Record a physical count of one wine at one location. This REPLACES the current figure ' +
+        'and is attributed to you. Confirm the wine, the location and the numbers with the person ' +
+        'before calling it — find_wine shows what is on record now.',
+      inputSchema: {
+        product_id:  z.string().describe('the wine id from find_wine'),
+        location_id: z.string().describe('the location id from list_wine_locations or find_wine'),
+        cases:       z.number().int().min(0).describe('full cases counted (12 bottles each)'),
+        bottles:     z.number().int().min(0).describe('loose bottles beyond the full cases'),
+        library_cases:   z.number().int().min(0).optional()
+          .describe('library cases, only where the location holds library stock'),
+        library_bottles: z.number().int().min(0).optional(),
+      },
+    }, guard('wine.inventory', async (args) => {
+      const result = await recordCount({
+        companyId: who.company_id,
+        userId: who.user_id,
+        ...args,
+      });
+      return text({
+        recorded: true,
+        ...result,
+        counted_by: who.display_name,
+        // Deliberately points at the screen rather than a tool: undo is not
+        // offered here yet, and recording a corrected figure is NOT the same
+        // thing. Undo restores the previous count and voids the bad rows, which
+        // is what keeps the ABC filing's as-of-date reconstruction honest; a
+        // fresh count just layers another figure on top.
+        note: 'This replaced the previous figure. If it was wrong, Undo on the '
+            + 'Wine Inventory screen puts the previous count back — recording a '
+            + 'corrected figure here does not do the same thing.',
+      });
+    }));
+  }
+
+  return server;
+}
+
+mcpConnectorRouter.post('/', async (req, res) => {
+  const who = await callerFromBearer(req);
+  // One answer for every reason — bad token, expired, revoked, no grant.
+  // Telling them which would be telling them about tokens they do not hold.
+  if (!who) {
+    return res.status(401).json({ error: 'Not signed in, or not granted TeamHub access' });
+  }
+  try {
+    const server = buildServer(who);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    res.on('close', () => { transport.close(); server.close(); });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error('[mcp-connector] serve failed:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'MCP request failed' });
+  }
+});
+
+// Stateless by design: there is no session to resume, so there is nothing for
+// GET or DELETE to do. Saying so beats a 404 that looks like a wrong URL.
+mcpConnectorRouter.get('/', (req, res) =>
+  res.status(405).json({ error: 'POST only (stateless MCP)' }));
+mcpConnectorRouter.delete('/', (req, res) =>
+  res.status(405).json({ error: 'POST only (stateless MCP)' }));

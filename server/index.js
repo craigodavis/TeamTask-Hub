@@ -87,6 +87,7 @@ import { talentPublicRouter } from './routes/talentPublic.js';
 import { talentAdminRouter } from './routes/talentAdmin.js';
 import { marketingRouter } from './routes/marketing.js';
 import { mcpDbRouter } from './routes/mcpDb.js';
+import { mcpConnectorRouter } from './routes/mcpConnector.js';
 import { ensureLocationsTables } from './ensureLocationsTables.js';
 import { ensureKindredWebTables } from './ensureKindredWebTables.js';
 import { runMigrations } from './scripts/run-migrations.js';
@@ -217,6 +218,12 @@ app.use('/api/permissions', requireAuth, permissionsRouter);
 // The path segment is the only thing guarding this endpoint: it carries no
 // requireAuth, by design, because MCP clients cannot present a TeamHub JWT.
 app.use(`/mcp/${process.env.MCP_PATH_SECRET}`, mcpDbRouter);
+
+// TeamHub's half of the Kith connector. Deliberately NOT behind requireAuth:
+// the caller carries a bearer Kith minted, not a TeamHub JWT, and the router
+// verifies it against kith.oauth_tokens itself. Must also sit above the SPA
+// fallback, or index.html answers it.
+app.use('/api/mcp', mcpConnectorRouter);
 
 app.get('/api/health', (req, res) => {
   res.json({ ok: true });
