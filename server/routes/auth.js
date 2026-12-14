@@ -72,9 +72,13 @@ router.post('/login', async (req, res) => {
     if (!email || !password) {
       return res.status(400).json({ error: 'email and password required' });
     }
+    // `u.deleted_at IS NULL` is the point of this query, not a detail of it.
+    // Removing somebody soft-deletes their row and used to leave the hash
+    // behind, and this query did not ask -- so a removed employee went on
+    // signing in. Every sign-in path in this file carries the same filter.
     let q = `SELECT u.id, u.company_id, u.email, u.display_name, u.role, u.password_hash, u.pin_hash, c.slug as company_slug, c.name as company_name
              FROM users u JOIN companies c ON c.id = u.company_id
-             WHERE u.email = $1`;
+             WHERE u.email = $1 AND u.deleted_at IS NULL`;
     const params = [email.toLowerCase()];
     if (company_slug) {
       q += ` AND c.slug = $2`;
@@ -148,7 +152,8 @@ router.post('/login', async (req, res) => {
 router.post('/view-as/:userId', requireAuth, requireOwner, async (req, res) => {
   const target = (
     await query(
-      `SELECT id, display_name, email, role FROM users WHERE id = $1 AND company_id = $2`,
+      `SELECT id, display_name, email, role FROM users
+        WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL`,
       [req.params.userId, req.companyId]
     )
   ).rows[0];
@@ -173,7 +178,8 @@ router.get('/me', async (req, res) => {
     const payload = jwt.verify(token, JWT_SECRET);
     const r = await query(
       `SELECT u.id, u.company_id, u.email, u.display_name, u.role, u.phone, u.pin_hash, c.name as company_name, c.slug as company_slug
-       FROM users u JOIN companies c ON c.id = u.company_id WHERE u.id = $1`,
+       FROM users u JOIN companies c ON c.id = u.company_id
+       WHERE u.id = $1 AND u.deleted_at IS NULL`,
       [payload.userId]
     );
     const user = r.rows[0];
@@ -217,7 +223,8 @@ router.post('/forgot-password', async (req, res) => {
     if (!email || !String(email).trim()) {
       return res.status(400).json({ error: 'email required' });
     }
-    let q = `SELECT u.id, u.email, u.company_id, c.slug FROM users u JOIN companies c ON c.id = u.company_id WHERE u.email = $1`;
+    let q = `SELECT u.id, u.email, u.company_id, c.slug FROM users u JOIN companies c ON c.id = u.company_id
+             WHERE u.email = $1 AND u.deleted_at IS NULL`;
     const params = [String(email).toLowerCase().trim()];
     if (company_slug) {
       q += ` AND c.slug = $2`;
@@ -259,7 +266,9 @@ router.post('/reset-password', async (req, res) => {
       return res.status(400).json({ error: 'token and new_password (min 6 chars) required' });
     }
     const t = await query(
-      `SELECT prt.user_id FROM password_reset_tokens prt WHERE prt.token = $1 AND prt.expires_at > NOW()`,
+      `SELECT prt.user_id FROM password_reset_tokens prt
+         JOIN users u ON u.id = prt.user_id AND u.deleted_at IS NULL
+        WHERE prt.token = $1 AND prt.expires_at > NOW()`,
       [token]
     );
     if (t.rows.length === 0) {
@@ -281,7 +290,8 @@ router.post('/send-reset-email', requireAuth, requireCapability('users.assist'),
     const { user_id } = req.body;
     if (!user_id) return res.status(400).json({ error: 'user_id required' });
     const target = await query(
-      `SELECT u.id, u.email FROM users u WHERE u.id = $1 AND u.company_id = $2`,
+      `SELECT u.id, u.email FROM users u
+        WHERE u.id = $1 AND u.company_id = $2 AND u.deleted_at IS NULL`,
       [user_id, req.companyId]
     );
     if (target.rows.length === 0) return res.status(404).json({ error: 'User not found' });
@@ -337,7 +347,7 @@ router.post('/pin-login', async (req, res) => {
     const r = await query(
       `SELECT u.id, u.company_id, u.email, u.display_name, u.role, u.pin_hash, c.slug as company_slug, c.name as company_name
        FROM users u JOIN companies c ON c.id = u.company_id
-       WHERE u.email = $1 LIMIT 1`,
+       WHERE u.email = $1 AND u.deleted_at IS NULL LIMIT 1`,
       [email.toLowerCase()]
     );
     const row = r.rows[0];

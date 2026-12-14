@@ -58,7 +58,16 @@ export async function requireAuth(req, res, next) {
     //
     // One indexed lookup per request. At this scale that is nothing next to
     // permissions being wrong.
-    const r = await query(`SELECT role FROM users WHERE id = $1`, [payload.userId]);
+    //
+    // `deleted_at IS NULL` is read the same way, and for a sharper reason.
+    // Tokens last 90 days. Removing somebody soft-deletes their row, so the row
+    // is still here and this lookup still found it -- their token went on
+    // working for the rest of its life, and so did signing in again (see
+    // routes/auth.js). A removed account is refused from the next request.
+    const r = await query(
+      `SELECT role FROM users WHERE id = $1 AND deleted_at IS NULL`,
+      [payload.userId]
+    );
     if (!r.rows.length) return res.status(401).json({ error: 'User not found' });
     req.role = r.rows[0].role;
 

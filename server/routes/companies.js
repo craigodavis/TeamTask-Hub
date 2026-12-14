@@ -2,6 +2,7 @@ import express from 'express';
 import bcrypt from 'bcryptjs';
 import { query } from '../db.js';
 import { requireCapability } from '../middleware/auth.js';
+import { removeUser } from '../lib/userRemoval.js';
 
 const router = express.Router();
 
@@ -111,12 +112,14 @@ router.delete('/:companyId/users/:userId', requireCapability('users.assist'), as
     if (req.userId === userId) return res.status(400).json({ error: 'Cannot delete your own account' });
 
     const existing = await query(
-      `SELECT id FROM users WHERE id = $1 AND company_id = $2`,
+      `SELECT id FROM users WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL`,
       [userId, companyId]
     );
     if (existing.rows.length === 0) return res.status(404).json({ error: 'User not found' });
 
-    await query(`DELETE FROM users WHERE id = $1 AND company_id = $2`, [userId, companyId]);
+    // Soft-deletes the row and takes their password and PIN with it.
+    // See lib/userRemoval.js.
+    await removeUser(userId, { companyId, actorUserId: req.userId });
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });

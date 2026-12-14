@@ -2,6 +2,7 @@ import express from 'express';
 import bcrypt from 'bcryptjs';
 import { query } from '../db.js';
 import { grantRolePreset } from '../lib/provisionUser.js';
+import { removeUsers } from '../lib/userRemoval.js';
 import twilio from 'twilio';
 import { executeSqlReadOnly, resolveParamsSnapshot } from './scheduledReportsHelper.js';
 import { sendMail } from '../mail.js';
@@ -112,6 +113,13 @@ async function runSquareAutoSyncForCompany(cId, actorUserId = null) {
     }
     const displayName = toDisplayName(tm, email);
     const squarePhone = norm(tm.phone_number);
+    // This lookup deliberately SEES soft-deleted rows, and that is load-bearing.
+    // Finding a removed person's row here means the sync updates it and moves on;
+    // adding `deleted_at IS NULL` would make it insert a fresh, live account
+    // instead, so the next nightly run would quietly re-hire everybody who is
+    // still an active Square team member but was removed from TeamHub on
+    // purpose. If re-hiring should restore an account, that wants to be a
+    // deliberate action on the Team screen, not a side effect of this loop.
     const existing = await query(
       `SELECT id, phone, display_name, square_team_member_id
        FROM users
@@ -158,29 +166,29 @@ async function runSquareAutoSyncForCompany(cId, actorUserId = null) {
   let removed = 0;
   if (currentSquareIds.length > 0) {
     const params = [cId, currentSquareIds];
-    let sql = `DELETE FROM users
+    let sql = `SELECT id FROM users
                WHERE company_id = $1
+                 AND deleted_at IS NULL
                  AND square_team_member_id IS NOT NULL
                  AND square_team_member_id != ALL($2::text[])`;
     if (actorUserId) {
       params.push(actorUserId);
       sql += ` AND id != $3`;
     }
-    sql += ` RETURNING id`;
-    const del = await query(sql, params);
-    removed = del.rowCount || 0;
+    const gone = await query(sql, params);
+    removed = (await removeUsers(gone.rows.map((r) => r.id), { companyId: cId, actorUserId })).length;
   } else {
     const params = [cId];
-    let sql = `DELETE FROM users
+    let sql = `SELECT id FROM users
                WHERE company_id = $1
+                 AND deleted_at IS NULL
                  AND square_team_member_id IS NOT NULL`;
     if (actorUserId) {
       params.push(actorUserId);
       sql += ` AND id != $2`;
     }
-    sql += ` RETURNING id`;
-    const del = await query(sql, params);
-    removed = del.rowCount || 0;
+    const gone = await query(sql, params);
+    removed = (await removeUsers(gone.rows.map((r) => r.id), { companyId: cId, actorUserId })).length;
   }
 
   return { company_id: cId, added, updated, skipped, removed, excluded: excludedIds.size, disabled: false };
@@ -586,13 +594,15 @@ router.post('/square/exclusions', async (req, res) => {
         [cId, memberId, req.userId]
       );
       // If excluded later, remove any currently synced account (except caller) so they stay out.
-      await query(
-        `DELETE FROM users
-         WHERE company_id = $1
-           AND square_team_member_id = $2
-           AND id != $3`,
+      const gone = await query(
+        `SELECT id FROM users
+          WHERE company_id = $1
+            AND deleted_at IS NULL
+            AND square_team_member_id = $2
+            AND id != $3`,
         [cId, memberId, req.userId]
       );
+      await removeUsers(gone.rows.map((r) => r.id), { companyId: cId, actorUserId: req.userId });
     } else {
       await query(
         `DELETE FROM square_user_exclusions
