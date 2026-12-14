@@ -20,6 +20,47 @@ async function getCompanyTimezone(companyId) {
   return r.rows[0]?.timezone || 'UTC';
 }
 
+/**
+ * When a transfer happened, for a move that is being recorded after the fact.
+ *
+ * Omitted, it is now() and nothing changes — that is every transfer made from
+ * the screen as somebody moves the wine.
+ *
+ * Given, it has to be a real instant that has already happened. A move dated
+ * into the future would sit in front of every later count in the as-of history
+ * and quietly win.
+ *
+ * A string carrying its own offset ("2026-12-13T19:00:00-07:00") is taken at
+ * face value. A bare one ("2026-12-13T19:00") is read in the COMPANY's
+ * timezone, deliberately — the production host runs on UTC, so reading it there
+ * would land a 7pm move at noon and nobody would notice until a filing.
+ *
+ * @returns {{at: Date|null, error?: string}}
+ */
+async function resolveMovedAt(raw, companyId) {
+  if (raw == null || String(raw).trim() === '') return { at: null };
+  const s = String(raw).trim();
+  const carriesZone = /(Z|[+-]\d{2}:?\d{2})$/i.test(s);
+  let at;
+  try {
+    const r = carriesZone
+      ? await query(`SELECT $1::timestamptz AS t`, [s])
+      : await query(`SELECT ($1::timestamp AT TIME ZONE $2) AS t`,
+                    [s, await getCompanyTimezone(companyId)]);
+    at = r.rows[0]?.t || null;
+  } catch {
+    at = null;
+  }
+  if (!at) {
+    return { at: null, error: 'moved_at is not a date I can read. Use 2026-12-13T19:00 (company time) or an ISO timestamp with an offset.' };
+  }
+  // A minute of slack for clock skew between whoever sent it and this box.
+  if (at.getTime() > Date.now() + 60_000) {
+    return { at: null, error: 'moved_at is in the future. Wine does not move forwards.' };
+  }
+  return { at };
+}
+
 // ── GET /api/products/inventory?location_id=X ────────────────────────────────
 // Entry-list data: every available-for-sale product with its current count at
 // this location, whether it was already counted today, and who/when last counted.
@@ -209,7 +250,7 @@ router.post('/undo', requireCapability('wine.inventory'), async (req, res) => {
 // product_inventory_log so an as-of-date snapshot stays correct — the log is what
 // the ABC filing reconstructs from.
 router.post('/transfer', requireCapability('wine.inventory'), async (req, res) => {
-  const { product_id, from_location_id, to_location_id, bottles, is_library, note } = req.body || {};
+  const { product_id, from_location_id, to_location_id, bottles, is_library, note, moved_at } = req.body || {};
   const companyId = cid(req);
   const qty = parseInt(bottles, 10);
   try {
@@ -239,6 +280,36 @@ router.post('/transfer', requireCapability('wine.inventory'), async (req, res) =
       });
     }
 
+    const when = await resolveMovedAt(moved_at, companyId);
+    if (when.error) return res.status(400).json({ error: when.error });
+
+    // A back-dated move must land AFTER the counts it is meant to adjust.
+    //
+    // product_inventory is current state and does not care, but the log is
+    // ordered, and an as-of-date snapshot takes the newest row at or before the
+    // date. Date the move at or before a count that already exists and the count
+    // wins: the history reads as though the wine never moved, while the live
+    // figure says it did. Refused rather than warned, because the two would only
+    // disagree in a report nobody reads until a filing.
+    if (when.at) {
+      const prior = await query(
+        `SELECT DISTINCT ON (l.location_id) l.location_id, l.counted_at, loc.name
+           FROM product.product_inventory_log l
+           JOIN locations loc ON loc.id = l.location_id
+          WHERE l.product_id = $1 AND l.location_id = ANY($2::uuid[]) AND l.voided_at IS NULL
+          ORDER BY l.location_id, l.counted_at DESC, l.id DESC`,
+        [product_id, [from_location_id, to_location_id]]
+      );
+      const clash = prior.rows.find((r) => when.at <= r.counted_at);
+      if (clash) {
+        return res.status(409).json({
+          error: `${clash.name} was counted at ${new Date(clash.counted_at).toISOString()}, which is later than the date you gave. Date the move after that count, or the count will override the move in the history.`,
+          counted_at: clash.counted_at,
+          location: clash.name,
+        });
+      }
+    }
+
     // One held connection for the whole thing. db.js's query() checks a client out
     // and releases it per call, so BEGIN and COMMIT issued through it would land on
     // different connections and the transaction would be a no-op — with a stray
@@ -266,10 +337,10 @@ router.post('/transfer', requireCapability('wine.inventory'), async (req, res) =
       );
       await client.query(
         `INSERT INTO product.inventory_transfers
-           (company_id, product_id, from_location_id, to_location_id, bottles, is_library, moved_by, note)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+           (company_id, product_id, from_location_id, to_location_id, bottles, is_library, moved_by, note, moved_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8, COALESCE($9::timestamptz, now()))`,
         [companyId, product_id, from_location_id, to_location_id, qty, !!is_library,
-         req.userId || null, (note || '').trim().slice(0, 500) || null]
+         req.userId || null, (note || '').trim().slice(0, 500) || null, when.at]
       );
       // Log both sides at their post-move levels, so an as-of-date snapshot for any
       // later date reflects where the wine actually was. counted_by is null: this is
@@ -283,9 +354,9 @@ router.post('/transfer', requireCapability('wine.inventory'), async (req, res) =
         const row = now.rows[0];
         await client.query(
           `INSERT INTO product.product_inventory_log
-             (product_id, location_id, company_id, total_bottles, library_bottles, counted_by)
-           VALUES ($1,$2,$3,$4,$5,NULL)`,
-          [product_id, loc, companyId, row?.total_bottles ?? 0, row?.library_bottles ?? 0]
+             (product_id, location_id, company_id, total_bottles, library_bottles, counted_by, counted_at)
+           VALUES ($1,$2,$3,$4,$5,NULL, COALESCE($6::timestamptz, now()))`,
+          [product_id, loc, companyId, row?.total_bottles ?? 0, row?.library_bottles ?? 0, when.at]
         );
       }
       // Moving wine INTO a library location is the same statement as counting it
@@ -343,6 +414,7 @@ router.post('/transfer', requireCapability('wine.inventory'), async (req, res) =
     res.status(201).json({
       ok: true,
       moved: qty,
+      moved_at: when.at ? when.at.toISOString() : null,  // null = recorded as now
       is_library: !!is_library,
       locations: after.rows,
       marked_library: flags.is_library === true,
