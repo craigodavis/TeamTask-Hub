@@ -15,6 +15,7 @@
  */
 
 import { createRequire } from 'module';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -195,6 +196,21 @@ export async function processReceiptPDF(companyId, buffer, filename, ctx, opts =
         }
       });
     }
+
+    // Final fallback: a photographed store receipt (the "Scan Receipt" flow)
+    // often has no printed order number and no caller-supplied externalId. Rather
+    // than reject it, synthesize a stable key from the receipt's OWN extracted
+    // fields (vendor + date + total + subtotal) so it imports and still dedups if
+    // the same receipt is scanned again. Only fails if the AI got nothing usable.
+    orders.forEach((order, i) => {
+      if (order.order_number) return;
+      const key = [normalizeVendor(order.vendor), order.order_date, order.total, order.subtotal]
+        .map((x) => String(x ?? '').trim()).join('|');
+      if (key.replace(/[|]/g, '').trim()) {
+        const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 16);
+        order.order_number = orders.length > 1 ? `SCAN-${hash}-${i + 1}` : `SCAN-${hash}`;
+      }
+    });
 
     if (!orders.length) {
       return [{ filename, error: 'Could not extract any order data from PDF.' }];
