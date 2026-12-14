@@ -137,9 +137,21 @@ export const APPS = [
       { to: '/recipes/list', label: 'Recipes', icon: I.chef, when: cap('kitchen.recipes') },
       { to: '/recipes/ingredients', label: 'Ingredients', icon: I.leaf, when: cap('kitchen.ingredients') },
       { to: '/recipes/catalog', label: 'Item Catalog', icon: I.catalog, when: cap('kitchen.catalog') },
-      { to: '/recipes/scan', label: 'Scan Receipt', icon: I.scan, when: cap('kitchen.receipts.scan') },
       { to: '/quickbooks', label: 'Receipts', icon: I.receipt, when: cap('kitchen.receipts') },
       { to: '/kitchen/sources', label: 'Receipt Sources', icon: I.inbox, when: cap('kitchen.receipt_sources') },
+    ],
+  },
+  {
+    // Standalone so it's one tap from the hamburger — the most frequent in-the-
+    // moment action (snap a receipt at the register). Still gated by the same
+    // kitchen.receipts.scan capability it had as a Kitchen sub-item.
+    id: 'scan',
+    name: 'Scan Receipt',
+    blurb: 'Snap a receipt and it files itself',
+    color: ['#2a5f7a', '#8fc4dd'],
+    icon: I.scan,
+    nav: [
+      { to: '/recipes/scan', label: 'Scan Receipt', icon: I.scan, when: cap('kitchen.receipts.scan') },
     ],
   },
   {
