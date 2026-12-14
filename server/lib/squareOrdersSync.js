@@ -8,6 +8,7 @@
  */
 
 import { query, pool } from '../db.js';
+import { accountStartYear, walkYears } from './squareHistory.js';
 
 async function getSquareConfig(companyId) {
   const r = await query(
@@ -122,6 +123,14 @@ export async function runOrdersSync(companyId, lastSyncedAt = null, window = nul
 
   const locationIds = await getLocationIds(token, base);
   if (!locationIds.length) throw new Error('No active Square locations found');
+
+  // First run: walk the account's whole history a year at a time rather than
+  // the old `Date.now() - 2 years` guess, which is what truncated our history.
+  // Windowed because an unbounded pull would hold every order in memory at once.
+  if (!lastSyncedAt && !window) {
+    const startYear = await accountStartYear(token, base);
+    return walkYears(startYear, (w) => runOrdersSync(companyId, null, w));
+  }
 
   const orders = await searchOrders(token, base, locationIds, lastSyncedAt, window);
   if (!orders.length) return { ordersUpserted: 0, lineItemsUpserted: 0 };

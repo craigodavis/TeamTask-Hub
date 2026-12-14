@@ -7,6 +7,7 @@
  * adjustments (e.g. retroactive Square Capital charges) stay accurate.
  */
 import { query, pool } from '../db.js';
+import { accountStartYear, walkYears } from './squareHistory.js';
 
 async function getSquareConfig(companyId) {
   const r = await query(`SELECT square_access_token, square_env FROM company_integrations WHERE company_id = $1`, [companyId]);
@@ -20,6 +21,13 @@ async function getSquareConfig(companyId) {
 export async function runPayoutSync(companyId, lastSyncedAt = null, window = null) {
   const { token, base } = await getSquareConfig(companyId);
   if (!token) throw new Error('Square access token not configured');
+
+  // See squareHistory.js: a first run covers the account's whole history,
+  // walked yearly so memory stays bounded.
+  if (!lastSyncedAt && !window) {
+    const startYear = await accountStartYear(token, base);
+    return walkYears(startYear, (w) => runPayoutSync(companyId, null, w));
+  }
 
   const beginTime = window
     ? window.startAt

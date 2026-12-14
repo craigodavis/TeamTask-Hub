@@ -20,6 +20,7 @@
  */
 
 import { query, pool } from '../db.js';
+import { accountStartYear, walkYears } from './squareHistory.js';
 
 async function getSquareConfig(companyId) {
   const r = await query(
@@ -96,6 +97,14 @@ async function searchTimecards(token, base, locationIds, updatedAfter, window = 
 export async function runShiftSync(companyId, lastSyncedAt = null, window = null) {
   const { token, base } = await getSquareConfig(companyId);
   if (!token) throw new Error('Square access token not configured');
+
+  // See squareHistory.js: a first run covers the account's whole history,
+  // walked yearly so memory stays bounded. Labor data typically starts later
+  // than sales -- empty early years just cost one cheap request each.
+  if (!lastSyncedAt && !window) {
+    const startYear = await accountStartYear(token, base);
+    return walkYears(startYear, (w) => runShiftSync(companyId, null, w));
+  }
 
   const locationIds = await getLocationIds(token, base);
   if (!locationIds.length) throw new Error('No active Square locations found');

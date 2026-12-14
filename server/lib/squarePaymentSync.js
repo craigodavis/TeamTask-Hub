@@ -4,6 +4,7 @@
  * Initial sync: 2 years. Incremental: since lastSyncedAt - 1hr.
  */
 import { query, pool } from '../db.js';
+import { accountStartYear, walkYears } from './squareHistory.js';
 
 async function getSquareConfig(companyId) {
   const r = await query(`SELECT square_access_token, square_env FROM company_integrations WHERE company_id = $1`, [companyId]);
@@ -17,6 +18,13 @@ async function getSquareConfig(companyId) {
 export async function runPaymentSync(companyId, lastSyncedAt = null, window = null) {
   const { token, base } = await getSquareConfig(companyId);
   if (!token) throw new Error('Square access token not configured');
+
+  // See squareHistory.js: a first run covers the account's whole history,
+  // walked yearly so memory stays bounded.
+  if (!lastSyncedAt && !window) {
+    const startYear = await accountStartYear(token, base);
+    return walkYears(startYear, (w) => runPaymentSync(companyId, null, w));
+  }
 
   // A windowed run is a backfill of one slice of history; otherwise this is the
   // ordinary incremental (1hr overlap) or the 2-year initial pull.
