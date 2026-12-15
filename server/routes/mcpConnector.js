@@ -306,6 +306,75 @@ function buildServer(who) {
     }));
   }
 
+  // ── Area winery sales: wine.market (owners and managers) ───────────────────
+  // Other wineries' public ISP ABC reports, loaded by
+  // scripts/import-abc-market.mjs. Read-only. Same table and the same grant as
+  // GET /api/abc/market.
+  if (can('wine.market')) {
+    const marketWhere = ({ winery, from_year, to_year }, params) => {
+      const where = ['company_id = $1'];
+      if (winery) { params.push(`%${winery}%`); where.push(`organization ILIKE $${params.length}`); }
+      if (from_year) { params.push(`${from_year}-01-01`); where.push(`period_month >= $${params.length}::date`); }
+      if (to_year) { params.push(`${to_year}-12-01`); where.push(`period_month <= $${params.length}::date`); }
+      return where.join(' AND ');
+    };
+    const marketArgs = {
+      winery: z.string().optional()
+        .describe('part of a winery name, e.g. "koenig"; omit for every tracked winery'),
+      from_year: z.number().int().optional().describe('first year to include, e.g. 2023'),
+      to_year: z.number().int().optional().describe('last year to include'),
+    };
+    const marketNote =
+      'Wine gallons self-reported to Idaho State Police ABC; not dollars. One 9-litre case is about '
+      + '2.38 gallons. Fujishin files one combined report for Fujishin Estate and Free Dog Wines. '
+      + 'The current year is partial: see months_reported.';
+
+    server.registerTool('area_winery_sales', {
+      description:
+        'Competitor / area winery sales: yearly wine-gallon totals per winery from their public '
+        + 'Idaho ABC monthly reports -- sales to consumers (direct/tasting room), to in-state and '
+        + 'out-of-state wholesalers, and to Idaho retailers. Tracked: Huston, Parma Ridge, Koenig, '
+        + 'Scoria, Famici, Fujishin.',
+      inputSchema: marketArgs,
+    }, guard('wine.market', async (args) => {
+      const params = [who.company_id];
+      const where = marketWhere(args, params);
+      const { rows } = await query(
+        `SELECT organization AS winery, license_ids, EXTRACT(YEAR FROM period_month)::int AS year,
+                COUNT(*)::int AS months_reported,
+                to_char(MAX(period_month), 'YYYY-MM') AS latest_month,
+                SUM(sales_consumers)::float AS sales_consumers,
+                SUM(sales_instate_wholesale)::float AS sales_instate_wholesale,
+                SUM(sales_outofstate_wholesale)::float AS sales_outofstate_wholesale,
+                SUM(sales_retail)::float AS sales_retail
+           FROM abc_market_reports WHERE ${where}
+          GROUP BY organization, license_ids, year
+          ORDER BY organization, year DESC`, params);
+      return text({ note: marketNote, years: rows });
+    }));
+
+    server.registerTool('area_winery_monthly', {
+      description:
+        'Competitor / area winery sales month by month: every line of each winery\'s public Idaho '
+        + 'ABC report (inventory, production, samples, each sales channel), in wine gallons. Use '
+        + 'area_winery_sales for yearly totals.',
+      inputSchema: marketArgs,
+    }, guard('wine.market', async (args) => {
+      const params = [who.company_id];
+      const where = marketWhere(args, params);
+      const { rows } = await query(
+        `SELECT organization AS winery, to_char(period_month, 'YYYY-MM') AS month,
+                beginning_inventory::float, purchases::float, production::float,
+                spoilage_samples::float, sales_instate_wholesale::float,
+                sales_outofstate_wholesale::float, sales_retail::float, sales_consumers::float,
+                returned_product::float, ending_inventory::float,
+                'https://apps.isp.idaho.gov/AbcReporting/bwReport/' || isp_report_id AS source
+           FROM abc_market_reports WHERE ${where}
+          ORDER BY organization, period_month DESC`, params);
+      return text({ note: marketNote, months: rows });
+    }));
+  }
+
   return server;
 }
 

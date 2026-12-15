@@ -85,6 +85,10 @@ export const CAPABILITIES = [
   { key: 'wine.products',            label: 'Products',           path: '/products',                   container: 'wine' },
   { key: 'wine.inventory',           label: 'Wine Inventory',     path: '/products/inventory',         container: 'wine' },
   { key: 'wine.reports',             label: 'Wine Reports',       path: '/products/inventory/report',  container: 'wine' },
+  // Other wineries' public ABC reports (GET /api/abc/market and the
+  // area_winery_* connector tools). API only for now, so it points at the ABC
+  // page it sits beside.
+  { key: 'wine.market',              label: 'Area Winery Sales (ABC)', path: '/abc',               container: 'wine' },
 
   { key: 'betty.use',                label: 'Betty Bookkeeper',   path: '/betty' },
   { key: 'gateway.use',              label: 'Gateway',            path: '/gateway' },

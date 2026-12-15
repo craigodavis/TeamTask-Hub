@@ -5747,6 +5747,83 @@ If the deposit is not received by that date, or if the date, guest count, venue 
   // on the shelf. 24 Into the Mystic: unbottled 2026-08-26, rebottled
   // 2026-09-02, and 772 of its bottles were still being deleted in November.
   `ALTER TABLE vintly.projects ADD COLUMN IF NOT EXISTS rebottled_on DATE`,
+
+  // ── 833–854: RESERVED for the Projects work (not yet on main) ───────────────
+  // Versions are this array's positions. The shared database already recorded
+  // 833–854 from the Projects branch (projects, project_templates, event_tasks
+  // columns, the Event template) when it ran locally, and 855–857 below were
+  // applied right after. Each slot here is a no-op that holds the numbering so
+  // 855–857 mean the same thing in code as in the database, and so the next
+  // migration appended on main lands on 858 rather than on a version already
+  // recorded and skipped in silence. When Projects merges, its 22 entries
+  // REPLACE these 22 placeholders, one for one, in order.
+  `SELECT 1 /* 833: reserved for Projects */`,
+  `SELECT 1 /* 834: reserved for Projects */`,
+  `SELECT 1 /* 835: reserved for Projects */`,
+  `SELECT 1 /* 836: reserved for Projects */`,
+  `SELECT 1 /* 837: reserved for Projects */`,
+  `SELECT 1 /* 838: reserved for Projects */`,
+  `SELECT 1 /* 839: reserved for Projects */`,
+  `SELECT 1 /* 840: reserved for Projects */`,
+  `SELECT 1 /* 841: reserved for Projects */`,
+  `SELECT 1 /* 842: reserved for Projects */`,
+  `SELECT 1 /* 843: reserved for Projects */`,
+  `SELECT 1 /* 844: reserved for Projects */`,
+  `SELECT 1 /* 845: reserved for Projects */`,
+  `SELECT 1 /* 846: reserved for Projects */`,
+  `SELECT 1 /* 847: reserved for Projects */`,
+  `SELECT 1 /* 848: reserved for Projects */`,
+  `SELECT 1 /* 849: reserved for Projects */`,
+  `SELECT 1 /* 850: reserved for Projects */`,
+  `SELECT 1 /* 851: reserved for Projects */`,
+  `SELECT 1 /* 852: reserved for Projects */`,
+  `SELECT 1 /* 853: reserved for Projects */`,
+  `SELECT 1 /* 854: reserved for Projects */`,
+
+  // ── 855+: Area winery sales (other wineries' public ABC reports) ───────────
+  // Every Idaho beer/wine licensee files the same monthly report we do, and the
+  // ISP publishes them at apps.isp.idaho.gov/AbcReporting. This holds the WINE
+  // column of the ones we track, one row per organization per month, loaded by
+  // scripts/import-abc-market.mjs. Public data; company_id is who tracks it.
+  //
+  // Keyed on the organization rather than a license because one report can
+  // cover several licenses: Fujishin files ONE report for Fujishin Estate
+  // (34246) and Free Dog Wines (8371) together, so license_ids is an array and
+  // the figures are the combined operation. Re-importing a month overwrites it
+  // (an amended report replaces the original).
+  `CREATE TABLE IF NOT EXISTS abc_market_reports (
+     id                         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+     company_id                 UUID NOT NULL,
+     organization               TEXT NOT NULL,
+     license_ids                INTEGER[] NOT NULL,
+     period_month               DATE NOT NULL,
+     isp_report_id              BIGINT NOT NULL,
+     submitted_on               DATE,
+     beginning_inventory        NUMERIC(12,2) NOT NULL DEFAULT 0,
+     purchases                  NUMERIC(12,2) NOT NULL DEFAULT 0,
+     production                 NUMERIC(12,2) NOT NULL DEFAULT 0,
+     spoilage_samples           NUMERIC(12,2) NOT NULL DEFAULT 0,
+     sales_instate_wholesale    NUMERIC(12,2) NOT NULL DEFAULT 0,
+     sales_outofstate_wholesale NUMERIC(12,2) NOT NULL DEFAULT 0,
+     sales_retail               NUMERIC(12,2) NOT NULL DEFAULT 0,
+     sales_consumers            NUMERIC(12,2) NOT NULL DEFAULT 0,
+     returned_product           NUMERIC(12,2) NOT NULL DEFAULT 0,
+     ending_inventory           NUMERIC(12,2) NOT NULL DEFAULT 0,
+     fetched_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     UNIQUE (company_id, organization, period_month)
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_abc_market_reports_company_month
+     ON abc_market_reports(company_id, period_month DESC)`,
+
+  // wine.market is in the manager/admin/owner presets (OPERATIONAL), but a
+  // preset only stamps NEW assignments -- today's owners and managers need the
+  // row written. Owner OR manager, nobody else, as asked. Appended at the end:
+  // versions are array positions.
+  `INSERT INTO user_capabilities (user_id, company_id, capability)
+   SELECT id, company_id, 'wine.market' FROM users
+    WHERE role IN ('owner', 'manager') AND deleted_at IS NULL
+   ON CONFLICT (user_id, capability) DO NOTHING`,
+
 ];
 
 export async function runMigrations() {

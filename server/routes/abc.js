@@ -5,6 +5,8 @@
  *   POST /api/abc/filing/:month/draft    save the computed filing as a draft awaiting review
  *   POST /api/abc/filing/:month/filed    mark a month as filed with the state (human only)
  *   GET  /api/abc/filings                filing history
+ *   GET  /api/abc/market                 other wineries' monthly reports (wine.market)
+ *   GET  /api/abc/market/summary         the same, totalled per winery per year
  *
  * Nothing here submits anything to the state. Betty prepares and saves; the
  * licensee reviews and submits. See docs/ABC_FILING.md and
@@ -13,6 +15,7 @@
 
 import express from 'express';
 import { query } from '../db.js';
+import { requireCapability } from '../middleware/auth.js';
 import { computeFiling, saveDraft, unfulfilledAsOf } from '../lib/abcFiling.js';
 import { runAbcPortalFill, lastPortalRun } from '../lib/abcPortal.js';
 
@@ -218,6 +221,69 @@ router.get('/portal-run/:month', async (req, res) => {
     res.json({ run: await lastPortalRun(cid(req), req.params.month) });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Area winery sales: other wineries' public ABC reports ────────────────────
+// Loaded by scripts/import-abc-market.mjs. Wine gallons only. Owners and
+// managers hold wine.market (migration 857).
+const MARKET_COLS = `organization, license_ids, to_char(period_month, 'YYYY-MM') AS month,
+  submitted_on, isp_report_id, beginning_inventory, purchases, production, spoilage_samples,
+  sales_instate_wholesale, sales_outofstate_wholesale, sales_retail, sales_consumers,
+  returned_product, ending_inventory, fetched_at`;
+
+/** Shared filters: ?organization=koenig (substring) &license=7672 &from=2024-01 &to=2025-12 */
+function marketFilter(req) {
+  const where = ['company_id = $1'];
+  const params = [cid(req)];
+  const { organization, license, from, to } = req.query;
+  if (organization) { params.push(`%${organization}%`); where.push(`organization ILIKE $${params.length}`); }
+  if (license) {
+    const n = Number(license);
+    if (!Number.isInteger(n)) throw new Error('license must be a number');
+    params.push(n); where.push(`$${params.length} = ANY(license_ids)`);
+  }
+  for (const [v, op] of [[from, '>='], [to, '<=']]) {
+    if (!v) continue;
+    if (!/^\d{4}(-\d{2})?$/.test(v)) throw new Error('from/to must be YYYY or YYYY-MM');
+    const m = v.length === 4 ? (op === '>=' ? `${v}-01` : `${v}-12`) : v;
+    params.push(`${m}-01`); where.push(`period_month ${op} $${params.length}::date`);
+  }
+  return { where: where.join(' AND '), params };
+}
+
+// GET /api/abc/market — one row per winery per month.
+router.get('/market', requireCapability('wine.market'), async (req, res) => {
+  try {
+    const { where, params } = marketFilter(req);
+    const r = await query(
+      `SELECT ${MARKET_COLS} FROM abc_market_reports WHERE ${where}
+        ORDER BY organization, period_month DESC`, params);
+    res.json({ unit: 'wine gallons', reports: r.rows });
+  } catch (err) {
+    res.status(/must be/.test(err.message) ? 400 : 500).json({ error: err.message });
+  }
+});
+
+// GET /api/abc/market/summary — totals per winery per year, with months reported.
+router.get('/market/summary', requireCapability('wine.market'), async (req, res) => {
+  try {
+    const { where, params } = marketFilter(req);
+    const r = await query(
+      `SELECT organization, license_ids, EXTRACT(YEAR FROM period_month)::int AS year,
+              COUNT(*)::int AS months_reported,
+              SUM(sales_consumers) AS sales_consumers,
+              SUM(sales_instate_wholesale) AS sales_instate_wholesale,
+              SUM(sales_outofstate_wholesale) AS sales_outofstate_wholesale,
+              SUM(sales_retail) AS sales_retail,
+              SUM(spoilage_samples) AS spoilage_samples,
+              to_char(MAX(period_month), 'YYYY-MM') AS latest_month
+         FROM abc_market_reports WHERE ${where}
+        GROUP BY organization, license_ids, year
+        ORDER BY organization, year DESC`, params);
+    res.json({ unit: 'wine gallons', years: r.rows });
+  } catch (err) {
+    res.status(/must be/.test(err.message) ? 400 : 500).json({ error: err.message });
   }
 });
 
