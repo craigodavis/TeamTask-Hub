@@ -49,6 +49,7 @@ import { startEventApprovalReminders } from './lib/eventApproval.js';
 import { startPromoReminderScheduler } from './lib/promoReminders.js';
 import { startZeroCanaryScheduler } from './lib/qboZeroCanary.js';
 import { startAbcPortalScheduler } from './lib/abcPortalScheduler.js';
+import { startAbcMarketScheduler } from './lib/abcMarket.js';
 import { settingsRouter } from './routes/settings.js';
 import { locationsRouter } from './routes/locations.js';
 import { debtRouter } from './routes/debt.js';
@@ -275,6 +276,7 @@ function startSchedulers() {
   startCapacityWatch();
   startZeroCanaryScheduler();
   startAbcPortalScheduler();
+  startAbcMarketScheduler();   // area winery ABC reports, weekly
 }
 
 runMigrations()
