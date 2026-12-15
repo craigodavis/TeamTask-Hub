@@ -327,6 +327,7 @@ function buildServer(who) {
     const marketNote =
       'Wine gallons self-reported to Idaho State Police ABC; not dollars. One 9-litre case is about '
       + '2.38 gallons. Fujishin files one combined report for Fujishin Estate and Free Dog Wines. '
+      + 'Kindred files as Davis Family Winery (Kindred Vineyards, LLC). '
       + 'The current year is partial: see months_reported.';
 
     server.registerTool('area_winery_sales', {
@@ -334,7 +335,8 @@ function buildServer(who) {
         'Competitor / area winery sales: yearly wine-gallon totals per winery from their public '
         + 'Idaho ABC monthly reports -- sales to consumers (direct/tasting room), to in-state and '
         + 'out-of-state wholesalers, and to Idaho retailers. Tracked: Huston, Parma Ridge, Koenig, '
-        + 'Scoria, Famici, Fujishin.',
+        + 'Scoria, Famici, Fujishin, Dunning, Hells Canyon, and Kindred itself (reported as '
+        + '"Davis Family Winery (Kindred Vineyards, LLC)") for comparison.',
       inputSchema: marketArgs,
     }, guard('wine.market', async (args) => {
       const params = [who.company_id];

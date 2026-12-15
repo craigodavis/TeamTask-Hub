@@ -18,8 +18,9 @@ import { query } from '../db.js';
 const COMPANY_ID = process.env.ABC_MARKET_COMPANY_ID || '8d2df498-b5c0-4f73-94cd-323956036113';
 const BASE = 'https://apps.isp.idaho.gov/AbcReporting';
 
-// Huston, Parma Ridge Winery, Koenig, Scoria, Famici, Fujishin Estate.
-const DEFAULT_LICENSES = [10882, 18703, 7672, 20554, 33418, 34246];
+// Huston, Parma Ridge Winery, Koenig, Scoria, Famici, Fujishin Estate,
+// Dunning Estates, Hells Canyon, and Kindred itself (files as Davis Family Winery).
+const DEFAULT_LICENSES = [10882, 18703, 7672, 20554, 33418, 34246, 37466, 28734, 26043];
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
   'August', 'September', 'October', 'November', 'December'];
