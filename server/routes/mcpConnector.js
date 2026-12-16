@@ -335,7 +335,7 @@ function buildServer(who) {
         'Competitor / area winery sales: yearly wine-gallon totals per winery from their public '
         + 'Idaho ABC monthly reports -- sales to consumers (direct/tasting room), to in-state and '
         + 'out-of-state wholesalers, and to Idaho retailers. Tracked: Huston, Parma Ridge, Koenig, '
-        + 'Scoria, Famici, Fujishin, Dunning, Hells Canyon, and Kindred itself (reported as '
+        + 'Scoria, Famici, Fujishin, Dunning, Hells Canyon, Williamson, and Kindred itself (reported as '
         + '"Davis Family Winery (Kindred Vineyards, LLC)") for comparison.',
       inputSchema: marketArgs,
     }, guard('wine.market', async (args) => {
