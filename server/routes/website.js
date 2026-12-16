@@ -8,7 +8,7 @@
  */
 import express from 'express';
 import { query } from '../db.js';
-import { availableTimes, createBooking, customFields, experienceTimes, restaurantSlug } from '../lib/resosClient.js';
+import { availableTimes, createBooking, customFields, experienceTimes, openingHoursDefs, candidateTablesInAreas, restaurantSlug } from '../lib/resosClient.js';
 import {
   KEYS as EVENT_KEYS, newToken, money, BOOKING_WINDOW, latestStart, resolveWindow,
 } from '../lib/eventRequests.js';
@@ -1258,7 +1258,34 @@ websiteRouter.post('/reservations/book', async (req, res) => {
       console.warn('[reservations/book] custom fields skipped:', e.message);
     }
 
-    const booking = await createBooking(base, cfg.api_key, {
+    // Which sitting the guest picked, and a table inside that sitting's own
+    // areas. ResOS seats by AREA PRIORITY and ignores the sitting's areas
+    // entirely, so a guest who chose "Firepit Seating" was being given an
+    // inside table — the sitting right, the seat wrong. Naming the table is the
+    // only thing that holds it; `areaId` is accepted and discarded.
+    //
+    // Both are best-effort: a booking must never fail because we could not work
+    // out where to put it. Without them ResOS seats as it does today.
+    let sittingId = String(req.body?.sittingId || '').trim();
+    let candidates = [];
+    if (sittingId) {
+      try {
+        const def = (await openingHoursDefs(base, cfg.api_key)).get(sittingId);
+        if (!def) sittingId = '';
+        else if (def.areas?.length) {
+          candidates = await candidateTablesInAreas(base, cfg.api_key, {
+            people, date, time,
+            areas: def.areas,
+            durationMins: Number(def.seating?.duration) || 120,
+          });
+        }
+      } catch (e) {
+        console.warn('[reservations/book] could not place in area:', e.message);
+      }
+    }
+
+    const bookingPayload = {
+      ...(sittingId ? { openingHourId: sittingId } : {}),
       date,
       time,
       people,
@@ -1282,7 +1309,30 @@ websiteRouter.post('/reservations/book', async (req, res) => {
       status: 'approved',
       comment: (comment || '').trim().slice(0, 1000),
       languageCode: 'en',
-    });
+    };
+
+    // Work down the candidates. ResOS refuses a table that has gone in the
+    // meantime with 422 "table not available at time" — it will not double-sell
+    // one — so a race shows up here rather than as two parties on one table.
+    // Trying the next candidate turns that into a seat in the right area; only
+    // when every one is gone do we let ResOS seat the booking itself, because a
+    // guest who completes the form must end up with a reservation.
+    let booking = null;
+    for (const tableId of candidates.slice(0, 4)) {
+      try {
+        booking = await createBooking(base, cfg.api_key, { ...bookingPayload, tables: [tableId] });
+        break;
+      } catch (e) {
+        if (e.status !== 422) throw e;
+        console.warn(`[reservations/book] table ${tableId} taken, trying the next`);
+      }
+    }
+    if (!booking) {
+      if (candidates.length) {
+        console.warn('[reservations/book] no table held in the chosen area; ResOS seating instead');
+      }
+      booking = await createBooking(base, cfg.api_key, bookingPayload);
+    }
 
     res.set('Cache-Control', 'no-store');
     // A successful create returns the booking id as a bare string.

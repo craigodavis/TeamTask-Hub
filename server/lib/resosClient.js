@@ -4,6 +4,10 @@
  * Used server-side only (the API key never leaves Team).
  */
 
+// Both venues are Mountain time. ResOS reads naive date-times as the venue's
+// own clock, so anything we send it has to be built in this zone.
+const VENUE_TZ = 'America/Denver';
+
 const authHeader = (apiKey) => `Basic ${Buffer.from(`${apiKey}:`).toString('base64')}`;
 
 // ResOS endpoints live under /v1. Normalize whatever base is stored so we always
@@ -120,7 +124,7 @@ function hoursRange(def) {
 // /openingHours defs, cached briefly per API key — carries the native `special`
 // (date-specific override) flag that /bookingFlow/times leaves off each block.
 const _ohCache = new Map();
-async function openingHoursDefs(base, apiKey) {
+export async function openingHoursDefs(base, apiKey) {
   const hit = _ohCache.get(apiKey);
   if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.defs;
   const r = await resosFetch(base, apiKey, '/openingHours');
@@ -283,6 +287,11 @@ export async function availableTimes(base, apiKey, { people, date }) {
     .map((b) => {
       const def = defs.get(b?._id) || {};
       return {
+        // The website sends this back when a guest books, so we can file the
+        // booking under the sitting they actually chose and seat them in that
+        // sitting's area. Without it two sittings at the same time are
+        // indistinguishable and ResOS seats by area priority instead.
+        id: String(b?._id || ''),
         title: String(b?.name || '').trim(),
         special: def.special === true,
         hours: hoursRange(def),
@@ -311,6 +320,136 @@ export async function availableTables(base, apiKey, { people, fromDateTime, toDa
   const list = Array.isArray(d) ? d : (d?.availableTables || d?.available || d?.tables || d?.data || []);
   // A table is bookable if not explicitly flagged booked/unavailable.
   return list.filter((t) => t && t.booked !== true && t.available !== false);
+}
+
+/**
+ * An instant from a venue-local wall clock, DST and all.
+ *
+ * Needed because ResOS speaks two different dialects of time: the booking and
+ * availability endpoints read naive strings as the VENUE'S local clock, while
+ * the booking records they return carry real UTC instants. Mixing the two is
+ * how an evening of bookings once read as empty.
+ */
+function localToEpoch(date, time, tz = VENUE_TZ) {
+  const naive = Date.parse(`${date}T${time}:00Z`);
+  if (!Number.isFinite(naive)) return NaN;
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+  const readBack = (ms) => {
+    const p = Object.fromEntries(dtf.formatToParts(new Date(ms))
+      .filter((x) => x.type !== 'literal').map((x) => [x.type, x.value]));
+    return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour === '24' ? '00' : p.hour}:${p.minute}:${p.second}Z`);
+  };
+  // Two passes settle it either side of a DST boundary.
+  let guess = naive;
+  for (let i = 0; i < 3; i++) guess = naive + (guess - readBack(guess));
+  return guess;
+}
+
+/** An instant back as the venue's own `YYYY-MM-DDTHH:MM:SS`, which is what ResOS wants. */
+function epochToLocalNaive(ms, tz = VENUE_TZ) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz, hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(ms)).filter((x) => x.type !== 'literal').map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}T${p.hour === '24' ? '00' : p.hour}:${p.minute}:${p.second}`;
+}
+
+/**
+ * Tables inside a sitting's own areas that could seat this party, best fit
+ * first. An ORDERED LIST rather than a single pick, because the caller has to
+ * be able to try the next one.
+ *
+ * Why any of this is needed: ResOS assigns a table itself, by AREA PRIORITY,
+ * and pays no attention to the areas the sitting is restricted to. The Creek
+ * has Inside at priority 10 and Firepit Patio at 5, so a booking filed under
+ * "New Year's Eve Firepit Seating" was seated at B2 Inside — verified against
+ * live bookings on 15 Dec. The sitting was right and the seat was wrong, which
+ * is worse than offering no choice at all when the firepit note promises
+ * outdoor seating that "cannot be substituted with indoor seating".
+ *
+ * `areaId` on the booking does not help: the API accepts it, stores nothing and
+ * changes nothing. Naming the table is the only thing that holds it.
+ *
+ * TWO TRAPS, both of which clubsteward hit first and documented:
+ *
+ *   - the window is the VENUE'S clock, not UTC. Sent as UTC it lands outside
+ *     service hours, finds nothing booked there and reports every table free.
+ *   - `availableTables` does not exclude tables that already have an
+ *     overlapping booking; it answers "what could seat this party" only. Its
+ *     `booked` flag read false for a table booked for that very window, tested
+ *     on 15 Dec. The bookings are the only reliable account of what is taken,
+ *     so they are what we check.
+ *
+ * ResOS does refuse a clash outright — 422 "table not available at time" — so a
+ * table taken in the moment between this call and the booking cannot be
+ * double-sold. It surfaces as a rejected booking, which is why the caller gets
+ * a list and works down it.
+ *
+ * @param {string[]} areas area ids the sitting is restricted to; [] means the
+ *   sitting draws on every area, where ResOS's own choice is already right.
+ * @returns {Promise<string[]>} table ids, best fit first; empty to let ResOS seat.
+ */
+export async function candidateTablesInAreas(base, apiKey, { people, date, time, areas, durationMins = 120 }) {
+  if (!Array.isArray(areas) || !areas.length) return [];
+  const want = new Set(areas);
+  const startMs = localToEpoch(date, time);
+  if (!Number.isFinite(startMs)) return [];
+  const endMs = startMs + durationMins * 60000;
+  const from = `${date}T${time}:00`;                 // venue-local, as ResOS reads it
+  const to = epochToLocalNaive(endMs);
+
+  let list;
+  try {
+    const r = await resosFetch(base, apiKey,
+      `/bookingFlow/availableTables?people=${encodeURIComponent(people)}`
+      + `&fromDateTime=${encodeURIComponent(from)}&toDateTime=${encodeURIComponent(to)}`
+      + `&returnAllTables=false`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    list = Array.isArray(r.data) ? r.data : r.data?.data || [];
+  } catch (e) {
+    console.warn('[resos] availableTables failed, letting ResOS seat:', e.message);
+    return [];
+  }
+
+  // What is actually occupied over this window. Both UTC days are read: an
+  // evening sitting in Mountain time falls on the next day in UTC — 7:30pm on
+  // 7 Nov is 02:30Z on the 8th — and reading one day misses the whole evening.
+  const taken = new Set();
+  try {
+    const days = [date, new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)];
+    for (const d of days) {
+      const r = await resosFetch(base, apiKey,
+        `/bookings?fromDateTime=${d}T00:00&toDateTime=${d}T23:59&limit=100`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      for (const b of (Array.isArray(r.data) ? r.data : r.data?.data || [])) {
+        if (['deleted', 'canceled', 'cancelled', 'noShow'].includes(String(b?.status))) continue;
+        const bStart = Date.parse(b?.dateTime) || localToEpoch(b?.date?.slice?.(0, 10), b?.time);
+        if (!Number.isFinite(bStart)) continue;
+        const bEnd = bStart + (Number(b?.duration) || durationMins) * 60000;
+        if (bEnd <= startMs || bStart >= endMs) continue;   // no overlap
+        for (const t of (b.tables || [])) taken.add(t?._id || t);
+      }
+    }
+  } catch (e) {
+    // Without this we cannot tell what is occupied, and handing out a taken
+    // table means the guest meets a refusal. Better to let ResOS seat them.
+    console.warn('[resos] bookings unreadable, letting ResOS seat:', e.message);
+    return [];
+  }
+
+  return list
+    .filter((t) => want.has(t.area?._id)
+      && t.bookableOnline !== false
+      && !taken.has(t._id)
+      && Number(t.seatsMax) >= Number(people))
+    .sort((a, b) => Number(a.seatsMax) - Number(b.seatsMax)
+      || Number(a.bookingPriority || 0) - Number(b.bookingPriority || 0))
+    .map((t) => t._id);
 }
 
 /** Create a booking. payload: { people, date 'YYYY-MM-DD', time 'HH:MM', guest:{name,email,phone}, comment } */
