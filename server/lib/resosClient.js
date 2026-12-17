@@ -199,6 +199,89 @@ async function widgetJson(host, path) {
 }
 
 /**
+ * For each slot, is the noted area the ONLY place left to sit?
+ *
+ * ResOS seats by area priority: Inside is 10 and the Firepit Patio 5, so while
+ * a single indoor table is free that is where the guest goes. Warning them
+ * about outdoor seating in that case is simply wrong, and a warning that cries
+ * wolf on every ordinary night is one nobody reads on the night it is true.
+ *
+ * So the warning is earned per TIME, not per sitting: it applies only to slots
+ * where every non-noted table is taken and the booking must therefore land
+ * outside. Worked out from the day's bookings rather than from
+ * availableTables, whose `booked` flag cannot be trusted (see
+ * candidateTablesInAreas).
+ *
+ * @returns {Promise<Map<string, Set<string>>>} area id → the slot times at
+ *   which that area is the only option. Empty map if we cannot tell, which
+ *   leaves the warning off rather than guessing.
+ */
+async function slotsOnlyInArea(base, apiKey, { date, people, areaIds, slotsByArea, siblingsByArea, durationMins }) {
+  const out = new Map();
+  if (!areaIds.length) return out;
+  let areas = [];
+  try {
+    const r = await resosFetch(base, apiKey, '/tables');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    areas = Array.isArray(r.data) ? r.data : r.data?.data || [];
+  } catch (e) {
+    console.warn('[resos] tables unreadable, no area warnings:', e.message);
+    return out;
+  }
+
+  const live = [];
+  try {
+    const days = [date, new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)];
+    for (const d of days) {
+      const r = await resosFetch(base, apiKey, `/bookings?fromDateTime=${d}T00:00&toDateTime=${d}T23:59&limit=100`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      for (const b of (Array.isArray(r.data) ? r.data : r.data?.data || [])) {
+        if (['deleted', 'canceled', 'cancelled', 'noShow'].includes(String(b?.status))) continue;
+        live.push(b);
+      }
+    }
+  } catch (e) {
+    console.warn('[resos] bookings unreadable, no area warnings:', e.message);
+    return out;
+  }
+
+  const fits = (t) => t.bookableOnline && Number(t.seatsMax) >= Number(people);
+  for (const areaId of areaIds) {
+    const noted = (areas.find((a) => a._id === areaId)?.tables || []).filter(fits);
+    if (!noted.length) continue;
+    // Everywhere else the SITTING could seat them. This has to come from the
+    // sitting's own areas: filtering by the areas we are warning about left
+    // Inside out of the comparison entirely, so every slot looked
+    // outside-only and the warning fired on nights with a dozen free indoor
+    // tables.
+    const siblings = siblingsByArea.get(areaId) || new Set();
+    const elsewhere = areas
+      .filter((a) => a._id !== areaId && a.bookableOnline && siblings.has(a._id))
+      .flatMap((a) => (a.tables || []).filter(fits));
+
+    const hits = new Set();
+    for (const time of (slotsByArea.get(areaId) || [])) {
+      const start = localToEpoch(date, time);
+      if (!Number.isFinite(start)) continue;
+      const end = start + durationMins * 60000;
+      const taken = new Set();
+      for (const b of live) {
+        const bs = Date.parse(b?.dateTime) || localToEpoch(String(b?.date || '').slice(0, 10), b?.time);
+        if (!Number.isFinite(bs)) continue;
+        const be = bs + (Number(b?.duration) || durationMins) * 60000;
+        if (be <= start || bs >= end) continue;
+        for (const t of (b.tables || [])) taken.add(t?._id || t);
+      }
+      const insideFree = elsewhere.some((t) => !taken.has(t._id));
+      const notedFree = noted.some((t) => !taken.has(t._id));
+      if (!insideFree && notedFree) hits.add(time);
+    }
+    if (hits.size) out.set(areaId, hits);
+  }
+  return out;
+}
+
+/**
  * Guest-facing notes for each seating area, by area id.
  *
  * Only the widget's own endpoint carries these. The authenticated `/tables`
@@ -231,9 +314,28 @@ export async function areaNotes(base, apiKey) {
         const areas = await widgetJson(widgetHost(slug),
           `/api/booking/getBookableAreas?restaurantId=${encodeURIComponent(restaurantId)}`
           + `&date=${encodeURIComponent(today)}&people=2`);
+        // Priorities come from the authenticated side; the widget omits them.
+        let prio = new Map();
+        try {
+          const t = await resosFetch(base, apiKey, '/tables');
+          for (const a of (Array.isArray(t.data) ? t.data : t.data?.data || []))
+            if (a.bookableOnline) prio.set(a._id, Number(a.bookingPriority) || 0);
+        } catch { /* priorities are a nicety; the notes still work without */ }
+        const top = Math.max(0, ...prio.values());
         for (const a of (Array.isArray(areas) ? areas : [])) {
           const note = String(a?.note || '').replace(/\s+/g, ' ').trim();
-          if (a?._id && note) map.set(a._id, { name: String(a.name || '').trim(), note });
+          if (!a?._id || !note) continue;
+          map.set(a._id, {
+            id: a._id,
+            name: String(a.name || '').trim(),
+            note,
+            // ResOS fills the highest-priority area first, so that is simply
+            // where people sit: its note is ordinary information ("All
+            // Reservations are for 90 minutes"), not a warning. A note on any
+            // other area describes somewhere a guest gets put only once the
+            // first is full, which is the case worth shouting about.
+            everyday: prio.has(a._id) && prio.get(a._id) === top,
+          });
         }
       }
     }
@@ -346,8 +448,11 @@ export async function availableTimes(base, apiKey, { people, date }) {
         .map((id) => notes.get(id))
         .filter(Boolean)
         .map((a) => ({
+          areaId: a.id,
           area: a.name,
           note: a.note,
+          // 'info' sits quietly under the sitting; 'warn' gets the loud box.
+          level: a.everyday ? 'info' : 'warn',
           // Whether the note covers the whole sitting or only part of it. A
           // sitting restricted to one noted area seats everyone there; one that
           // also reaches Inside only *might*, and saying "you will be outside"
@@ -369,6 +474,50 @@ export async function availableTimes(base, apiKey, { people, date }) {
       };
     })
     .filter((s) => s.slots.length);
+
+  // Keep a warning only for the times it is actually true of. ResOS fills the
+  // higher-priority area first, so while an indoor table is free that is where
+  // the guest goes and the outdoor note is simply wrong. A warning shown on
+  // every ordinary night is one nobody reads on the night it matters.
+  if (sections.some((s) => s.areaNotes.length)) {
+    const slotsByArea = new Map();
+    const duration = Math.max(60, ...sections.map((s) =>
+      Number(defs.get(s.id)?.seating?.duration) || 0)) || 120;
+    const siblingsByArea = new Map();
+    for (const sec of sections) {
+      const secAreas = (defs.get(sec.id)?.areas || []);
+      for (const w of sec.areaNotes) {
+        if (w.level === 'info') continue;  // always shown, never timed
+        if (w.all) continue;            // the whole sitting is in that area
+        const prev = slotsByArea.get(w.areaId) || [];
+        slotsByArea.set(w.areaId, [...prev, ...sec.slots]);
+        const sib = siblingsByArea.get(w.areaId) || new Set();
+        for (const id of secAreas) if (id !== w.areaId) sib.add(id);
+        siblingsByArea.set(w.areaId, sib);
+      }
+    }
+    let onlyIn = new Map();
+    if (slotsByArea.size) {
+      try {
+        onlyIn = await slotsOnlyInArea(base, apiKey, {
+          date, people, durationMins: duration,
+          areaIds: [...slotsByArea.keys()], siblingsByArea,
+          slotsByArea: new Map([...slotsByArea].map(([k, v]) => [k, [...new Set(v)]])),
+        });
+      } catch (e) { console.warn('[resos] could not time the area warnings:', e.message); }
+    }
+    for (const sec of sections) {
+      sec.areaNotes = sec.areaNotes
+        .map((w) => {
+          if (w.level === 'info' || w.all) return w;
+          const hits = onlyIn.get(w.areaId);
+          if (!hits) return null;       // indoors is free throughout — no warning
+          const when = sec.slots.filter((t) => hits.has(t));
+          return when.length ? { ...w, slots: when, all: when.length === sec.slots.length } : null;
+        })
+        .filter(Boolean);
+    }
+  }
 
   const times = sortTimes(sections.flatMap((s) => s.slots));
   const seenTitle = new Set();
