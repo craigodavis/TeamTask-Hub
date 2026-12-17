@@ -198,6 +198,53 @@ async function widgetJson(host, path) {
   return t ? JSON.parse(t) : null;
 }
 
+/**
+ * Guest-facing notes for each seating area, by area id.
+ *
+ * Only the widget's own endpoint carries these. The authenticated `/tables`
+ * returns `internalNote`, which is for staff and is empty here — the text a
+ * guest needs ("This is OUTSIDE heated Seating... Seats cannot be substituted
+ * with indoor seating") lives solely on the widget's getBookableAreas.
+ *
+ * Why it matters: a sitting is not restricted to one area. The Creek's weekly
+ * "Wine Lounge" blocks draw on Inside AND Firepit Patio, so a guest booking an
+ * ordinary night can be seated outdoors in December having been told nothing.
+ * Four parties were on firepit tables on 17 Dec for exactly that reason. The
+ * note belongs to the AREA, so it has to be pulled in and shown against every
+ * sitting that can reach that area, not only the one sitting named after it.
+ *
+ * Cached for five minutes: it changes about as often as the furniture.
+ */
+const _areaNoteCache = new Map();
+export async function areaNotes(base, apiKey) {
+  const hit = _areaNoteCache.get(apiKey);
+  if (hit && hit.until > Date.now()) return hit.map;
+  const map = new Map();
+  try {
+    const slug = await restaurantSlug(base, apiKey);
+    if (slug) {
+      const r = await resosFetch(base, apiKey, '/bookings?skip=0&limit=1');
+      const list = Array.isArray(r.data) ? r.data : (r.data?.data || []);
+      const restaurantId = list[0]?.restaurantId;
+      if (restaurantId) {
+        const today = localDay(new Date().toISOString());
+        const areas = await widgetJson(widgetHost(slug),
+          `/api/booking/getBookableAreas?restaurantId=${encodeURIComponent(restaurantId)}`
+          + `&date=${encodeURIComponent(today)}&people=2`);
+        for (const a of (Array.isArray(areas) ? areas : [])) {
+          const note = String(a?.note || '').replace(/\s+/g, ' ').trim();
+          if (a?._id && note) map.set(a._id, { name: String(a.name || '').trim(), note });
+        }
+      }
+    }
+  } catch (e) {
+    // A missing note must never stop times being offered.
+    console.warn('[resos] area notes unavailable:', e.message);
+  }
+  _areaNoteCache.set(apiKey, { map, until: Date.now() + 5 * 60 * 1000 });
+  return map;
+}
+
 /** The local calendar day a stored instant falls on, in the vineyard's zone. */
 function localDay(iso, tz = 'America/Denver') {
   const d = new Date(iso);
@@ -283,10 +330,32 @@ export async function availableTimes(base, apiKey, { people, date }) {
   // display; the merged `times` is only for the "any time bookable?" checks.
   let defs;
   try { defs = await openingHoursDefs(base, apiKey); } catch { defs = new Map(); }
+  // Notes that belong to the SEATING AREAS a sitting can draw on, not to the
+  // sitting itself. Without these a guest booking an ordinary Creek night can
+  // be put at a firepit table in December having been warned of nothing, which
+  // is what happened to four parties on 17 Dec.
+  let notes;
+  try { notes = await areaNotes(base, apiKey); } catch { notes = new Map(); }
   const sections = blocks
     .map((b) => {
       const def = defs.get(b?._id) || {};
+      // An empty `areas` means the sitting draws on every area, so every note
+      // applies. Named areas narrow it to those.
+      const ids = (def.areas || []).length ? def.areas : [...notes.keys()];
+      const warnings = ids
+        .map((id) => notes.get(id))
+        .filter(Boolean)
+        .map((a) => ({
+          area: a.name,
+          note: a.note,
+          // Whether the note covers the whole sitting or only part of it. A
+          // sitting restricted to one noted area seats everyone there; one that
+          // also reaches Inside only *might*, and saying "you will be outside"
+          // when they may well be indoors is its own kind of wrong.
+          all: ids.length === 1,
+        }));
       return {
+        areaNotes: warnings,
         // The website sends this back when a guest books, so we can file the
         // booking under the sitting they actually chose and seat them in that
         // sitting's area. Without it two sittings at the same time are
