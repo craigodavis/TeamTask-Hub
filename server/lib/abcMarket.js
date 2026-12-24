@@ -21,7 +21,8 @@ export const DEFAULT_LICENSES = [10882, 18703, 7672, 20554, 33418, 34246, 37466,
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
   'August', 'September', 'October', 'November', 'December'];
 
-// Report line label -> column. Order matters: each line's numbers run up to the next label.
+// Report line label -> column. Labels are matched against the whole cell: "Production"
+// also occurs inside "Purchases/In-State Production Transfer" and a column header.
 const LINES = [
   ['Beginning Inventory', 'beginning_inventory'],
   ['Purchases/In-State Production Transfer', 'purchases'],
@@ -85,7 +86,7 @@ async function listReports(licenseId, sinceMonth = null) {
 }
 
 /** Parse one report page. Returns null when it has no wine column. */
-function parseReport(html) {
+export function parseReport(html) {
   const t = toText(html);
   const start = t.indexOf('Report for:');
   const head = t.slice(start, t.indexOf('Beginning Inventory', start));
@@ -98,14 +99,21 @@ function parseReport(html) {
   const forText = head.slice('Report for:'.length).trim();
   const licenseIds = [...forText.matchAll(/(?:^|\bID \d{5}(?:-\d{4})?\s+)(\d{3,6}) /g)].map((m) => Number(m[1]));
 
+  // Each line is one table row: label cell, then one cell per column.
+  const table = html.match(/<table id='cli-[\s\S]*?<\/table>/)?.[0] || '';
+  const rows = new Map([...table.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(([, tr]) => {
+    const cells = [...tr.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/g)].map((c) => toText(c[1]).trim());
+    return [cells[0], cells.slice(1)];
+  }));
+
   const out = { licenseIds };
-  LINES.forEach(([label, col], i) => {
-    const a = t.indexOf(`${label} `, start);
-    if (a < 0) return;
-    const end = i + 1 < LINES.length ? t.indexOf(`${LINES[i + 1][0]} `, a + label.length) : t.length;
-    const nums = t.slice(a + label.length, end).match(/-?[\d,]+(?:\.\d+)?/g) || [];
-    if (nums.length >= cols.length) out[col] = Number(nums[wineAt].replace(/,/g, ''));
-  });
+  for (const [label, col] of LINES) {
+    const cells = rows.get(label);
+    const num = cells?.length === cols.length && cells[wineAt].match(/-?[\d,]*\.?\d+/);
+    // A line we cannot read is an error, never a zero.
+    if (!num) throw new Error(`Could not read "${label}" on the report`);
+    out[col] = Number(num[0].replace(/,/g, ''));
+  }
   return out;
 }
 
@@ -162,7 +170,7 @@ export async function importAbcMarket({ companyId = DEFAULT_COMPANY_ID, licenses
              submitted_on = EXCLUDED.submitted_on,
              ${cols.map((c) => `${c} = EXCLUDED.${c}`).join(', ')}, fetched_at = NOW()`,
           [companyId, organization, licenseIds, r.month, r.reportId, r.submittedOn,
-            ...cols.map((c) => parsed[c] ?? 0)]
+            ...cols.map((c) => parsed[c])]
         );
         n++;
       }
