@@ -36,12 +36,10 @@ const LINES = [
   ['Ending Inventory', 'ending_inventory'],
 ];
 
-// A report shows only the columns the licensee holds, in this order.
-const HEADERS = [
-  ['beer', /(?<!Strong )Beer Gallons/], ['strong', /Strong Beer Gallons/],
-  ['contract', /Contracted Beer Production/], ['wine', /Wine Gallons/],
-  ['lowproof', /Low Proof Spirits Gallons/],
-];
+// Older reports (2016 on) differ: a shorter purchases label, and some have no
+// returned-product line at all, which means none was reported.
+const OLD_LABELS = { 'Purchases/In-State Production Transfer': 'Purchases' };
+const OPTIONAL_LINES = new Set(['Returned Product']);
 
 const decode = (s) => s
   .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
@@ -90,10 +88,6 @@ export function parseReport(html) {
   const t = toText(html);
   const start = t.indexOf('Report for:');
   const head = t.slice(start, t.indexOf('Beginning Inventory', start));
-  const cols = HEADERS.filter(([, h]) => h.test(head)).map(([k]) => k);
-  const wineAt = cols.indexOf('wine');
-  if (wineAt < 0) return null;
-
   // "Report for: 8371 Free Dog Wines 15593 ... 34246 Fujishin Estate Winery ..." --
   // the organization is the report's own name; licenses are every id listed.
   const forText = head.slice('Report for:'.length).trim();
@@ -106,9 +100,15 @@ export function parseReport(html) {
     return [cells[0], cells.slice(1)];
   }));
 
+  // The heading row names the columns; a report shows only those the licensee holds.
+  const cols = [...rows.values()][0] || [];
+  const wineAt = cols.indexOf('Wine Gallons');
+  if (wineAt < 0) return null;
+
   const out = { licenseIds };
   for (const [label, col] of LINES) {
-    const cells = rows.get(label);
+    const cells = rows.get(label) || rows.get(OLD_LABELS[label]);
+    if (!cells && OPTIONAL_LINES.has(label)) { out[col] = 0; continue; }
     const num = cells?.length === cols.length && cells[wineAt].match(/-?[\d,]*\.?\d+/);
     // A line we cannot read is an error, never a zero.
     if (!num) throw new Error(`Could not read "${label}" on the report`);
