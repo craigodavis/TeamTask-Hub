@@ -233,6 +233,8 @@ const MARKET_COLS = `organization, license_ids, to_char(period_month, 'YYYY-MM')
   returned_product, ending_inventory, fetched_at`;
 
 /** Shared filters: ?organization=koenig (substring) &license=7672 &from=2024-01 &to=2025-12 */
+// wine_added = production + purchases: wineries report bottled wine on either
+// line, so production alone reads as zero for some that make plenty.
 function marketFilter(req) {
   const where = ['company_id = $1'];
   const params = [cid(req)];
@@ -257,7 +259,7 @@ router.get('/market', requireCapability('wine.market'), async (req, res) => {
   try {
     const { where, params } = marketFilter(req);
     const r = await query(
-      `SELECT ${MARKET_COLS} FROM abc_market_reports WHERE ${where}
+      `SELECT ${MARKET_COLS}, production + purchases AS wine_added FROM abc_market_reports WHERE ${where}
         ORDER BY organization, period_month DESC`, params);
     res.json({ unit: 'wine gallons', reports: r.rows });
   } catch (err) {
@@ -277,6 +279,9 @@ router.get('/market/summary', requireCapability('wine.market'), async (req, res)
               SUM(sales_outofstate_wholesale) AS sales_outofstate_wholesale,
               SUM(sales_retail) AS sales_retail,
               SUM(spoilage_samples) AS spoilage_samples,
+              SUM(production + purchases) AS wine_added,
+              SUM(production) AS production,
+              SUM(purchases) AS purchases,
               to_char(MAX(period_month), 'YYYY-MM') AS latest_month
          FROM abc_market_reports WHERE ${where}
         GROUP BY organization, license_ids, year

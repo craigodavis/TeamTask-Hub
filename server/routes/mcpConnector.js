@@ -328,13 +328,20 @@ function buildServer(who) {
       'Wine gallons self-reported to Idaho State Police ABC; not dollars. One 9-litre case is about '
       + '2.38 gallons. Fujishin files one combined report for Fujishin Estate and Free Dog Wines. '
       + 'Kindred files as Davis Family Winery (Kindred Vineyards, LLC). '
-      + 'The current year is partial: see months_reported.';
+      + 'The current year is partial: see months_reported. '
+      + 'wine_added = production + purchases (the "Purchases/In-State Production Transfer" line). '
+      + 'Use wine_added, never production alone, for how much wine a winery brought in: wineries '
+      + 'report bottled wine on either line, so a zero production does not mean no wine was made. '
+      + 'It is wine added to inventory in that period, not that year\'s harvest, and the purchases '
+      + 'line can include finished wine bought from others. Some wineries book a whole year in one '
+      + 'month (Koenig in December).';
 
     server.registerTool('area_winery_sales', {
       description:
         'Competitor / area winery sales: yearly wine-gallon totals per winery from their public '
         + 'Idaho ABC monthly reports -- sales to consumers (direct/tasting room), to in-state and '
-        + 'out-of-state wholesalers, and to Idaho retailers. Tracked: Huston, Parma Ridge, Koenig, '
+        + 'out-of-state wholesalers, and to Idaho retailers -- plus wine_added, the wine each one '
+        + 'brought into inventory (production and purchases/transfers combined). Tracked: Huston, Parma Ridge, Koenig, '
         + 'Scoria, Famici, Fujishin, Dunning, Hells Canyon, Williamson (Williamson Orchards Inc), and Kindred itself (reported as '
         + '"Davis Family Winery (Kindred Vineyards, LLC)") for comparison.',
       inputSchema: marketArgs,
@@ -348,7 +355,10 @@ function buildServer(who) {
                 SUM(sales_consumers)::float AS sales_consumers,
                 SUM(sales_instate_wholesale)::float AS sales_instate_wholesale,
                 SUM(sales_outofstate_wholesale)::float AS sales_outofstate_wholesale,
-                SUM(sales_retail)::float AS sales_retail
+                SUM(sales_retail)::float AS sales_retail,
+                SUM(production + purchases)::float AS wine_added,
+                SUM(production)::float AS production,
+                SUM(purchases)::float AS purchases
            FROM abc_market_reports WHERE ${where}
           GROUP BY organization, license_ids, year
           ORDER BY organization, year DESC`, params);
@@ -358,7 +368,8 @@ function buildServer(who) {
     server.registerTool('area_winery_monthly', {
       description:
         'Competitor / area winery sales month by month: every line of each winery\'s public Idaho '
-        + 'ABC report (inventory, production, samples, each sales channel), in wine gallons. Use '
+        + 'ABC report (inventory, production, purchases/transfers, samples, each sales channel), plus '
+        + 'wine_added (production and purchases combined), in wine gallons. Use '
         + 'area_winery_sales for yearly totals.',
       inputSchema: marketArgs,
     }, guard('wine.market', async (args) => {
@@ -367,6 +378,7 @@ function buildServer(who) {
       const { rows } = await query(
         `SELECT organization AS winery, to_char(period_month, 'YYYY-MM') AS month,
                 beginning_inventory::float, purchases::float, production::float,
+                (production + purchases)::float AS wine_added,
                 spoilage_samples::float, sales_instate_wholesale::float,
                 sales_outofstate_wholesale::float, sales_retail::float, sales_consumers::float,
                 returned_product::float, ending_inventory::float,
