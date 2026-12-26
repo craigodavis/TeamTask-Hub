@@ -342,7 +342,8 @@ function buildServer(who) {
         + 'Idaho ABC monthly reports -- sales to consumers (direct/tasting room), to in-state and '
         + 'out-of-state wholesalers, and to Idaho retailers -- plus wine_added, the wine each one '
         + 'brought into inventory (production and purchases/transfers combined). Tracked: Huston, Parma Ridge, Koenig, '
-        + 'Scoria, Famici, Fujishin, Dunning, Hells Canyon, Williamson (Williamson Orchards Inc), and Kindred itself (reported as '
+        + 'Scoria, Famici, Fujishin, Dunning, Hells Canyon, Williamson (Williamson Orchards Inc), '
+        + 'Ste Chapelle (Saint Chapelle; search "chapelle"), Sawtooth Winery, and Kindred itself (reported as '
         + '"Davis Family Winery (Kindred Vineyards, LLC)") for comparison.',
       inputSchema: marketArgs,
     }, guard('wine.market', async (args) => {
