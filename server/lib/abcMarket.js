@@ -16,8 +16,10 @@ const BASE = 'https://apps.isp.idaho.gov/AbcReporting';
 
 // Huston, Parma Ridge Winery, Koenig, Scoria, Famici, Fujishin Estate,
 // Dunning Estates, Hells Canyon, Williamson, Ste Chapelle,
-// Sawtooth Winery, and Kindred itself (files as Davis Family Winery).
-export const DEFAULT_LICENSES = [10882, 18703, 7672, 20554, 33418, 34246, 37466, 28734, 1298, 11437, 1204, 26043];
+// Sawtooth Winery, Veer, Vale/Hat Ranch, Telaya, Split Rail,
+// and Kindred itself (files as Davis Family Winery).
+export const DEFAULT_LICENSES = [10882, 18703, 7672, 20554, 33418, 34246, 37466, 28734, 1298, 11437, 1204,
+  31431, 13149, 12277, 14991, 26043];
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
   'August', 'September', 'October', 'November', 'December'];
@@ -114,6 +116,8 @@ export function parseReport(html) {
     // A line we cannot read is an error, never a zero.
     if (!num) throw new Error(`Could not read "${label}" on the report`);
     out[col] = Number(num[0].replace(/,/g, ''));
+    // Normally added back ("+ 6.34"); a few old reports deduct it ("- ( 6.34 )").
+    if (col === 'returned_product' && /^-\s*\(/.test(cells[wineAt])) out[col] = -out[col];
   }
   return out;
 }

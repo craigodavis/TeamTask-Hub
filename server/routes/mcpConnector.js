@@ -334,7 +334,9 @@ function buildServer(who) {
       + 'report bottled wine on either line, so a zero production does not mean no wine was made. '
       + 'It is wine added to inventory in that period, not that year\'s harvest, and the purchases '
       + 'line can include finished wine bought from others. Some wineries book a whole year in one '
-      + 'month (Koenig in December).';
+      + 'month (Koenig in December). Figures are kept exactly as filed, typos included: Ste Chapelle '
+      + 'filed March 2023 production as 11,554,378 (evidently 11,554.378) and reversed it in April 2023 '
+      + 'as 11,542,823 of sales_retail, so ignore those two lines and its 2023 retail and wine_added totals.';
 
     server.registerTool('area_winery_sales', {
       description:
@@ -343,7 +345,8 @@ function buildServer(who) {
         + 'out-of-state wholesalers, and to Idaho retailers -- plus wine_added, the wine each one '
         + 'brought into inventory (production and purchases/transfers combined). Tracked: Huston, Parma Ridge, Koenig, '
         + 'Scoria, Famici, Fujishin, Dunning, Hells Canyon, Williamson (Williamson Orchards Inc), '
-        + 'Ste Chapelle (Saint Chapelle; search "chapelle"), Sawtooth Winery, and Kindred itself (reported as '
+        + 'Ste Chapelle (Saint Chapelle; search "chapelle"), Sawtooth Winery, Veer, Vale Wine Co & Hat Ranch '
+        + '(one combined report), Telaya, Split Rail, and Kindred itself (reported as '
         + '"Davis Family Winery (Kindred Vineyards, LLC)") for comparison.',
       inputSchema: marketArgs,
     }, guard('wine.market', async (args) => {
